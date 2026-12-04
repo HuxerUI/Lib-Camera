@@ -50,3 +50,19 @@ huxerui_use_library(example_camera
         TARGET HuxerUI::Camera
         PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
+
+huxerui_use_library(example_camera
+        TARGET HuxerUI::QRCode
+        URL "https://github.com/HuxerUI/Lib-QRCode.git"
+        COMMIT "533c793e3e4dc0d735bb1083763023afc3755ac7"
+)
+
+if (NOT HUXERUI_LIBRARY_GRAPH_ONLY AND TARGET HuxerUI::huxerui_static)
+    # The pinned QRCode target adds a second framework dependency after huxerui_add_library selects the static one.
+    get_target_property(camera_qrcode_target HuxerUI::QRCode ALIASED_TARGET)
+    foreach (camera_qrcode_property IN ITEMS LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+        get_target_property(camera_qrcode_links ${camera_qrcode_target} ${camera_qrcode_property})
+        list(REMOVE_ITEM camera_qrcode_links HuxerUI::huxerui)
+        set_property(TARGET ${camera_qrcode_target} PROPERTY ${camera_qrcode_property} "${camera_qrcode_links}")
+    endforeach ()
+endif ()

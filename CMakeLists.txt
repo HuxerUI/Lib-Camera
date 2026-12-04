@@ -103,13 +103,14 @@ else ()
     huxerui_use_library(huxerui_camera PUBLIC TARGET HuxerUI::Media PATH "${HUXERUI_CAMERA_MEDIA_PATH}")
 endif ()
 
-set(HUXERUI_CAMERA_AUDIO_CAPTURE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-AudioCapture"
-        CACHE PATH "Lib-AudioCapture source checkout required by Camera")
 if (TARGET HuxerUI::AudioCapture)
     huxerui_use_library(huxerui_camera PUBLIC TARGET HuxerUI::AudioCapture)
 else ()
     huxerui_use_library(huxerui_camera PUBLIC
-            TARGET HuxerUI::AudioCapture PATH "${HUXERUI_CAMERA_AUDIO_CAPTURE_PATH}")
+            TARGET HuxerUI::AudioCapture
+            URL "https://github.com/HuxerUI/Lib-AudioCapture.git"
+            COMMIT "94a5962c56ba1adbb6bebb1ab4bceb1e090627bc"
+    )
 endif ()
 
 if (HUXERUI_LIBRARY_GRAPH_ONLY)

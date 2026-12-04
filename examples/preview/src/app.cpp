@@ -3,6 +3,8 @@
 #include <huxerui/camera.h>
 #include <app_resources.h>
 
+#include "scan.h"
+
 #if defined(__ANDROID__)
 #include <huxerui/android/platform_registry.h>
 #endif
@@ -31,7 +33,7 @@ const Color accent = Color::Rgb(111, 226, 190);
 const Color record_red = Color::Rgb(255, 78, 89);
 const Color camera_yellow = Color::Rgb(255, 215, 78);
 
-enum class CaptureMode { Photo, Video };
+enum class CaptureMode { Photo, Video, Scan };
 enum class VideoPhase { Idle, Authorizing, Starting, Recording, Finishing };
 
 Text Label(StringVariant text, float size = 13.0F, Color color = secondary,
@@ -431,49 +433,38 @@ View LightingButton(ImageResource icon, const char* label, const char* indicator
                                      .descendants = SemanticDescendantPolicy::Exclude});
 }
 
-[[huxerui::composable]]
 View CaptureModePicker(State<CaptureMode> mode, bool enabled) {
-  static constexpr float tab_width = 88.0F;
-  auto drag = UseState(std::optional<float>{});
+  static constexpr float tab_width = 84.0F;
   const CaptureMode selected = mode;
-  const bool video = selected == CaptureMode::Video;
-  const float centered = video ? -tab_width / 2.0F : tab_width / 2.0F;
-  const auto displacement = drag.Get();
-  auto select = [mode, drag](CaptureMode value) {
-    mode = value;
-    drag = std::nullopt;
-  };
-  auto tab = [selected, select](CaptureMode value, const char* title) {
+  auto tab = [selected, mode](CaptureMode value, const char* title) {
     const bool current = selected == value;
     return Stack {
       Label(title, 13.0F, current ? accent : secondary, FontWeight::SemiBold),
     }.With(
-        Frame{.width = tab_width, .height = 44.0F},
+        Frame{.width = tab_width, .height = 40.0F},
         Align(HorizontalAlignment::Center, VerticalAlignment::Center),
+        Background(current ? Color::Rgb(30, 61, 53) : Color::Transparent()),
+        CornerRadius(18.0F),
         Focusable(),
         PointerCursor(PointerCursorKind::Hand),
         Semantics{.role = SemanticRole::Tab, .label = title, .selected = current,
                   .descendants = SemanticDescendantPolicy::Exclude}
-    ).OnClick([select, value] { select(value); });
+    ).OnClick([mode, value] { mode = value; });
   };
   return Stack {
     Row {
-      tab(CaptureMode::Photo, "PHOTO"),
-      tab(CaptureMode::Video, "VIDEO"),
-    }.With(displacement ? Offset(Point{centered + *displacement, 0.0F})
-        : Offset(AnimateTo(Point{centered, 0.0F}, TweenSpec{0.18, Easing::EaseOut}))),
-  }.With(
-      Align(HorizontalAlignment::Center, VerticalAlignment::Center),
-      Semantics{.role = SemanticRole::TabList, .label = "Capture mode"},
-      Enabled(enabled),
-      DragGesture{.axis = Axis::Horizontal}
-  ).On<DragEvents::Changed>([drag, video](const DragEvent& event) {
-    drag = video ? std::clamp(event.translation.x, 0.0F, tab_width)
-                 : std::clamp(event.translation.x, -tab_width, 0.0F);
-  }).On<DragEvents::Ended>([selected, video, select](const DragEvent& event) {
-    const float travel = video ? event.translation.x : -event.translation.x;
-    select(travel >= tab_width * 0.4F ? (video ? CaptureMode::Photo : CaptureMode::Video) : selected);
-  }).On<DragEvents::Canceled>([drag](const DragEvent&) { drag = std::nullopt; });
+      tab(CaptureMode::Photo, "Photo"),
+      tab(CaptureMode::Video, "Video"),
+      tab(CaptureMode::Scan, "Scan"),
+    }.With(Padding(4.0F), Background(surface), Border(outline, 1.0F), CornerRadius(23.0F),
+           Semantics{.role = SemanticRole::TabList, .label = "Capture mode"}, Enabled(enabled),
+           DragGesture{.axis = Axis::Horizontal})
+        .On<DragEvents::Ended>([mode, selected](const DragEvent& event) {
+          if (std::abs(event.translation.x) < 34.0F) return;
+          const int direction = event.translation.x < 0.0F ? 1 : -1;
+          mode = static_cast<CaptureMode>(std::clamp(static_cast<int>(selected) + direction, 0, 2));
+        }),
+  }.With(Align(HorizontalAlignment::Center, VerticalAlignment::Center));
 }
 
 View ShutterButton(const char* label, bool video, bool recording, bool enabled) {
@@ -628,6 +619,47 @@ View CompositionGrid() {
       paint.DrawLine({0.0F, y}, {size.width, y}, line, StrokeStyle{.width = 1.0F});
     }
   });
+}
+
+View ScanGuide(bool recognized) {
+  return Canvas([recognized](PaintContext& paint, Size size) {
+    const float side = std::min({size.width * 0.76F, size.height * 0.63F, 360.0F});
+    if (side <= 0.0F) return;
+    const float left = (size.width - side) / 2.0F;
+    const float top = (size.height - side) / 2.0F;
+    const float right = left + side;
+    const float bottom = top + side;
+    const auto shade = Color::Rgb(4, 9, 14, recognized ? 0.68F : 0.48F);
+    paint.DrawRect({0.0F, 0.0F, size.width, top}, shade);
+    paint.DrawRect({0.0F, bottom, size.width, size.height - bottom}, shade);
+    paint.DrawRect({0.0F, top, left, side}, shade);
+    paint.DrawRect({right, top, size.width - right, side}, shade);
+
+    const auto line = StrokeStyle{.width = recognized ? 4.0F : 3.0F, .cap = StrokeCap::Round};
+    const float leg = std::min(side * 0.13F, 34.0F);
+    const auto corner = [&](Point point, float dx, float dy) {
+      paint.DrawLine(point, {point.x + dx, point.y}, accent, line);
+      paint.DrawLine(point, {point.x, point.y + dy}, accent, line);
+    };
+    corner({left, top}, leg, leg);
+    corner({right, top}, -leg, leg);
+    corner({left, bottom}, leg, -leg);
+    corner({right, bottom}, -leg, -leg);
+  }).With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch));
+}
+
+View ScanResultCard(const camera_preview::ScanResult& result, const std::string& copy_status,
+                    bool copying, std::function<void()> copy, std::function<void()> scan_again) {
+  return Column {
+    Label(result.format, 12.0F, accent, FontWeight::SemiBold),
+    Label(result.value, 16.0F, foreground, FontWeight::Medium).LineLimit(3).Overflow(TextOverflow::Ellipsis),
+    copy_status.empty() ? View() : View(Label(copy_status, 12.0F)),
+    Row {
+      Button("Copy").OnClick(std::move(copy)).With(Enabled(!copying)),
+      Button("Scan again").OnClick(std::move(scan_again)),
+    }.With(Spacing(8.0F)),
+  }.With(Spacing(8.0F), Padding(14.0F), CrossAlign(CrossAxisAlignment::Stretch),
+         Background(surface), Border(outline, 1.0F), CornerRadius(16.0F));
 }
 
 View EmptyPreview(const camera::CameraStatus& status, bool authorizing, const std::string& permission_error) {
@@ -806,6 +838,11 @@ View CameraWorkspace() {
   auto video_file = UseState(std::optional<File>{});
   auto saving_video = UseState(false);
   auto video_message = UseState(std::string{});
+  auto scan_result = UseState(std::optional<camera_preview::ScanResult>{});
+  auto scan_error = UseState(std::string{});
+  auto scan_copy_status = UseState(std::string{});
+  auto scan_attempt = UseState(std::uint64_t{0});
+  auto copying_scan = UseState(false);
   auto zoom_controls = UseState(ZoomControlState{});
   auto selection = UseState(ViewfinderSelection{});
   auto application = UseApplication();
@@ -816,10 +853,12 @@ View CameraWorkspace() {
   const std::size_t frame_rate = capture_frame_rate;
   constexpr std::uint32_t widths[]{0, 1280, 1920};
   constexpr std::uint32_t heights[]{0, 720, 1080};
+  const bool scan = mode.Get() == CaptureMode::Scan;
+  static const camera::AnalysisConfig scan_options = camera_preview::ScanOptions();
   auto session = camera::UseCamera({.facing = facing, .active = active,
       .preferred_capture_pixel_width = widths[resolution], .preferred_capture_pixel_height = heights[resolution],
       .preferred_capture_fps = frame_rate == 0 ? std::nullopt : std::optional{frame_rate == 1 ? 30.0 : 60.0},
-      .device_id = device_id});
+      .device_id = device_id, .analysis = scan ? std::optional{scan_options} : std::nullopt});
   const VideoPhase phase = video_phase;
   const auto microphone = audio::UseAudioCapture({
       .active = phase == VideoPhase::Starting || phase == VideoPhase::Recording || phase == VideoPhase::Finishing,
@@ -835,6 +874,43 @@ View CameraWorkspace() {
   const ImageFit selected_fit = fit;
   const camera::PreviewOptions preview_options{.fit = selected_fit, .mirror = mirror};
   const bool live = status.state == camera::SessionState::Running && status.preview.has_value();
+  const auto scan_generation = status.analysis.generation;
+  const auto attempt = scan_attempt.Get();
+  const bool scan_ready = scan && live && status.analysis.state == camera::AnalysisState::Running &&
+      scan_generation.has_value() && !scan_result->has_value();
+  auto clear_scan = [scan_result, scan_error, scan_copy_status, copying_scan] {
+    scan_result = std::nullopt;
+    scan_error = std::string{};
+    scan_copy_status = std::string{};
+    copying_scan = false;
+  };
+  Lifecycle(clear_scan, scan, scan_generation);
+  Lifecycle([session, tasks, mode, scan_result, scan_error, scan_attempt, attempt, scan_generation, scan_ready]
+                () -> std::function<void()> {
+    if (!scan_ready) return [] {};
+    auto accepting = std::make_shared<std::atomic<bool>>(true);
+    auto result = session.SubscribeAnalysis({.output = camera_preview::scan_output, .delivery = {.max_fps = 8.0},
+        .on_frame = [session, tasks, mode, scan_result, scan_attempt, attempt, scan_generation, accepting](
+                        const camera::AnalysisFrameView& frame) {
+          if (!accepting->load() || frame.Info().id.generation != scan_generation) return;
+          auto decoded = camera_preview::DecodeScanFrame(frame);
+          if (!decoded || !accepting->exchange(false)) return;
+          tasks.Post([session, mode, scan_result, scan_attempt, attempt, scan_generation, value = std::move(*decoded)] {
+            if (mode.Get() == CaptureMode::Scan && scan_attempt.Get() == attempt &&
+                session.Status().analysis.generation == scan_generation) scan_result = value;
+          });
+        }});
+    if (!result.Succeeded()) {
+      scan_error = result.Error().message;
+      return [] {};
+    }
+    auto subscription = std::make_shared<camera::AnalysisSubscription>(std::move(result).Value());
+    return [accepting, subscription] {
+      accepting->store(false);
+      subscription->Cancel();
+    };
+  }, scan_ready, scan_generation, attempt);
+
   const auto texture = status.preview ? status.preview->texture : nullptr;
   const auto rotation = status.preview ? status.preview->rotation : camera::PreviewRotation::R0;
   Lifecycle([selection] {
@@ -854,6 +930,7 @@ View CameraWorkspace() {
   const bool failed = status.state == camera::SessionState::Failed;
   const bool stopping = status.state == camera::SessionState::Stopping;
   const bool video = mode.Get() == CaptureMode::Video;
+  const bool continuous_light = video || scan;
   const bool video_busy = phase != VideoPhase::Idle;
   const bool recording = status.recording_video && phase == VideoPhase::Recording;
   const bool paused = recording && status.recording_paused;
@@ -877,9 +954,43 @@ View CameraWorkspace() {
       changing_torch = false;
     });
   };
-  Lifecycle([video, torch_enabled, changing_torch, set_torch, torch_error] {
-    if (!video && torch_enabled && !changing_torch && torch_error->empty()) set_torch(false);
-  }, video, torch_enabled, changing_torch.Get());
+  Lifecycle([continuous_light, torch_enabled, changing_torch, set_torch, torch_error] {
+    if (!continuous_light && torch_enabled && !changing_torch && torch_error->empty()) set_torch(false);
+  }, continuous_light, torch_enabled, changing_torch.Get());
+
+  auto scan_again = [scan_attempt, clear_scan] {
+    scan_attempt = scan_attempt.Get() + 1;
+    clear_scan();
+  };
+  auto copy_scan = [application, tasks, session, scan_generation, scan_result, scan_attempt, mode, copying_scan,
+                    scan_copy_status] {
+    if (!scan_result->has_value() || copying_scan) return;
+    auto clipboard = application.Clipboard();
+    if (!clipboard) {
+      scan_copy_status = std::string("Clipboard unavailable");
+      return;
+    }
+    const auto attempt = scan_attempt.Get();
+    copying_scan = true;
+    scan_copy_status = std::string{};
+    try {
+      auto request = clipboard->WriteItemAsync({.text = scan_result->value().value});
+      tasks.Launch([request = std::move(request), session, scan_generation, scan_attempt, attempt, mode,
+                    copying_scan, scan_copy_status]() mutable -> Task<void> {
+        bool copied = false;
+        try {
+          copied = co_await std::move(request);
+        } catch (const std::exception&) {}
+        if (scan_attempt.Get() != attempt || mode.Get() != CaptureMode::Scan ||
+            session.Status().analysis.generation != scan_generation) co_return;
+        copying_scan = false;
+        scan_copy_status = std::string(copied ? "Copied" : "Could not copy the code");
+      });
+    } catch (const std::exception&) {
+      copying_scan = false;
+      scan_copy_status = std::string("Could not copy the code");
+    }
+  };
 
   auto show_settings = [sheets, session, facing, device_id, fit, mirror, grid, comparison, capture_resolution, capture_frame_rate] {
     sheets.Show([session, facing, device_id, fit, mirror, grid, comparison, capture_resolution, capture_frame_rate](
@@ -897,6 +1008,11 @@ View CameraWorkspace() {
   };
 
   auto start_camera = [active, authorizing, permission_error, application, tasks, session] {
+#if defined(__EMSCRIPTEN__)
+    permission_error = std::string{};
+    if (active) session.Retry();
+    else active = true;
+#else
     if (authorizing) return;
     authorizing = true;
     permission_error = std::string{};
@@ -919,6 +1035,7 @@ View CameraWorkspace() {
       }
       authorizing = false;
     });
+#endif
   };
   Lifecycle(start_camera);
 
@@ -1031,13 +1148,17 @@ View CameraWorkspace() {
   };
 
   const Color status_color = status.state == camera::SessionState::Running ? accent : secondary;
+  const auto scanned = scan_result.Get();
+  const bool scan_unavailable = status.analysis.state == camera::AnalysisState::Unavailable || !scan_error->empty();
+  const char* scan_state = scanned ? "CODE FOUND" : !live ? StateName(status.state)
+      : scan_unavailable ? "SCANNER UNAVAILABLE" : scan_ready ? "SCANNING" : "STARTING SCANNER";
   View badge = recording || phase == VideoPhase::Finishing
       ? RecordingBadge(session, recording && live, paused)
-      : StatusBadge(StateName(status.state), status_color);
+      : StatusBadge(scan ? scan_state : StateName(status.state), scan && scan_unavailable ? secondary : status_color);
 
   View preview = Stack {
     camera::CameraPreview(session, preview_options).Key("main-preview"),
-    live && grid ? CompositionGrid() : View(),
+    live && grid && !scan ? CompositionGrid() : View(),
   }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch));
   if (live && (status.can_focus_and_meter || status.exposure_compensation)) {
     preview = std::move(preview).With(ViewfinderTapInput{})
@@ -1089,12 +1210,12 @@ View CameraWorkspace() {
 
   const auto selected_point = live ? selection->point : std::nullopt;
   View light_control;
-  if (live && video && status.torch) {
+  if (live && continuous_light && status.torch) {
     light_control = LightingButton(app::images::torch, torch_enabled ? "Turn off torch" : "Turn on torch",
                                    nullptr, torch_enabled,
                                    !changing_torch && (torch_enabled || status.torch->available))
         .OnClick([set_torch, torch_enabled] { set_torch(!torch_enabled); }).Key("torch");
-  } else if (live && !video && (flash.supports_auto || flash.supports_on)) {
+  } else if (live && !continuous_light && (flash.supports_auto || flash.supports_on)) {
     const bool automatic = selected_flash == camera::FlashMode::Auto;
     const bool forced = selected_flash == camera::FlashMode::On;
     light_control = LightingButton(automatic || forced ? app::images::flash : app::images::flash_off,
@@ -1105,6 +1226,7 @@ View CameraWorkspace() {
   View viewfinder = Stack {
     std::move(preview).Key("preview-surface"),
     live ? View() : EmptyPreview(status, authorizing, permission_error),
+    live && scan ? ScanGuide(scanned.has_value()) : View(),
     selected_point ? View(ViewfinderOverlay {
       MeteringReticle(status.can_focus_and_meter).LayoutValue<ViewfinderPoint>({*selected_point}),
       status.exposure_compensation
@@ -1130,7 +1252,7 @@ View CameraWorkspace() {
           })
       ),
       Spacer(),
-      live && comparison ? View(Row {
+      live && comparison && !scan ? View(Row {
         Spacer(),
         Column {
           camera::CameraPreview(session, {.fit = ImageFit::Contain, .mirror = camera::MirrorMode::Off})
@@ -1173,26 +1295,48 @@ View CameraWorkspace() {
       : IconButton(app::images::photo, "View last photo").OnClick(show_photo).With(Enabled(photo->HasValue())))
       .With(Background(control_background), CornerRadius(14.0F));
 
-  View controls = Column {
-    video_file->has_value() && picker->CanSaveFiles() ? View(Button(saving_video ? "Saving video" : "Save video")
-        .OnClick(save_video).With(Enabled(!saving_video && !video_busy))) : View(),
-    video_message->empty() ? View() : View(Label(video_message.Get(), 12.0F)),
-    photo_error->empty() ? View() : View(Label(photo_error.Get(), 12.0F, Color::Rgb(255, 162, 156))),
-    torch_error->empty() ? View() : View(Label(torch_error.Get(), 12.0F, Color::Rgb(255, 162, 156))),
-    CaptureModePicker(mode, !video_busy && !status.capturing_photo && !changing_torch),
-    Stack {
+  auto flip_camera = [facing, device_id, status, scan, scan_again] {
+    const auto current = status.actual_facing ? status.actual_facing : facing.Get();
+    if (scan) scan_again();
+    device_id = std::nullopt;
+    facing = current == camera::Facing::Front ? camera::Facing::Back : camera::Facing::Front;
+  };
+  const auto flip_button = [flip_camera, authorizing, stopping] {
+    return IconButton(app::images::flip, "Switch front and rear camera").OnClick(flip_camera)
+        .With(Enabled(!authorizing && !stopping), Background(control_background), CornerRadius(14.0F));
+  };
+
+  View mode_controls;
+  if (scan && scanned) {
+    mode_controls = ScanResultCard(*scanned, scan_copy_status.Get(), copying_scan.Get(), copy_scan, scan_again);
+  } else if (scan) {
+    const auto message = !scan_error->empty() ? scan_error.Get()
+        : status.analysis.error ? status.analysis.error->message : std::string("Center a QR code or barcode");
+    mode_controls = Row {
+      can_retry ? View(Button("Try again").OnClick(start_camera).With(Grow()))
+        : Label(message, 14.0F, foreground, FontWeight::Medium).LineLimit(2).With(Grow()),
+      flip_button(),
+    }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center), Padding(8.0F));
+  } else {
+    mode_controls = Stack {
       Row {
         left_control,
         Spacer(),
         primary,
         Spacer(),
-        IconButton(app::images::flip, "Switch front and rear camera").OnClick([facing, device_id, status] {
-          const auto current = status.actual_facing ? status.actual_facing : facing.Get();
-          device_id = std::nullopt;
-          facing = current == camera::Facing::Front ? camera::Facing::Back : camera::Facing::Front;
-        }).With(Enabled(!authorizing && !stopping), Background(control_background), CornerRadius(14.0F)),
+        flip_button(),
       }.With(Frame{.width = 288.0F}, CrossAlign(CrossAxisAlignment::Center)),
-    }.With(Frame{.height = 68.0F}, Align(HorizontalAlignment::Center, VerticalAlignment::Center)),
+    }.With(Frame{.height = 68.0F}, Align(HorizontalAlignment::Center, VerticalAlignment::Center));
+  }
+
+  View controls = Column {
+    !scan && video_file->has_value() && picker->CanSaveFiles() ? View(Button(saving_video ? "Saving video" : "Save video")
+        .OnClick(save_video).With(Enabled(!saving_video && !video_busy))) : View(),
+    scan || video_message->empty() ? View() : View(Label(video_message.Get(), 12.0F)),
+    scan || photo_error->empty() ? View() : View(Label(photo_error.Get(), 12.0F, Color::Rgb(255, 162, 156))),
+    torch_error->empty() ? View() : View(Label(torch_error.Get(), 12.0F, Color::Rgb(255, 162, 156))),
+    CaptureModePicker(mode, !video_busy && !status.capturing_photo && !changing_torch),
+    mode_controls,
   }.With(
       Spacing(8.0F),
       Padding(EdgeInsets::Symmetric(16.0F, 8.0F)),

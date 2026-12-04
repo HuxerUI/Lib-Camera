@@ -22,10 +22,9 @@ huxerui_use_library(my_app
 )
 ```
 
-Camera requires `HuxerUI::Media` and `HuxerUI::AudioCapture`. Use existing CMake targets or place `Lib-Media`
-and `Lib-AudioCapture` beside `Lib-Camera`. Set `HUXERUI_CAMERA_MEDIA_PATH` and
-`HUXERUI_CAMERA_AUDIO_CAPTURE_PATH` to use other source checkouts. AudioCapture must provide
-`AudioReader::FinishInput()`.
+Camera requires `HuxerUI::Media` and `HuxerUI::AudioCapture`. Supply a Media target, place `Lib-Media`
+beside `Lib-Camera`, or set `HUXERUI_CAMERA_MEDIA_PATH` to its source checkout. Camera uses an existing
+AudioCapture target when provided, otherwise CMake fetches a pinned commit from the official Lib-AudioCapture repository.
 
 Include the public headers and register the camera module in your application's `application_hooks`:
 
@@ -257,7 +256,7 @@ Android recording requires API 28 or later.
 Read `session.Status().torch` for the active camera's continuous light capability and observed state. Call
 `session.SetTorchEnabledAsync(true)` from a UI task to turn on the light during preview or recording.
 The light belongs to the camera session and stays on when recording pauses or ends. Switching cameras
-or closing the session turns it off. The example shows a torch button in video mode and turns off the
+or closing the session turns it off. The example shows a torch button in video and scan modes and turns off the
 light when switching to photo mode.
 
 ## Record with a Microphone
@@ -285,7 +284,7 @@ For recording, publish a `GlTexture` on Android, a `PixelBufferTexture` with an 
 
 ## Run the Example
 
-The [preview example](examples/preview) includes permission handling, camera switching, fitting and mirroring controls, a composition grid, simultaneous previews, photo review, and file export.
+The [preview example](examples/preview) includes permission handling, camera switching, fitting and mirroring controls, a composition grid, simultaneous previews, photo review, and file export. The example also uses [Lib-QRCode](https://github.com/HuxerUI/Lib-QRCode) to scan QR codes and barcodes from the analysis output. Its CMake configuration fetches a pinned revision of the decoder.
 
 From `examples/preview`, build and run for your target platform:
 
@@ -296,7 +295,9 @@ huxerui run android --profile debug
 
 Replace `android` with `ios`, `macos`, or `windows` as needed. For Android, use `--java-home /path/to/jdk17` if your default Java installation is unsuitable. Running on an iOS device requires your own signing configuration. The example already includes the Apple camera and microphone usage descriptions.
 
-The example opens in **PHOTO** and starts the preview automatically after camera access is granted. The viewfinder fills the window above the capture controls, with **Preview settings** in the upper corner. Tap or swipe the **PHOTO** and **VIDEO** labels to choose a capture mode. In **PHOTO**, press the white shutter to capture and use the photo icon to review or save the latest image. In **VIDEO**, press the red shutter and allow microphone access to start recording. The recording badge shows the recorded video duration in whole seconds. Use the control to the left of the shutter to pause or resume. Press the shutter again to finalize the MP4 with microphone audio, then select **Save video** to export it to a location you choose in the system file picker. You can retry if you dismiss the picker. A failed camera session offers **Try again**.
+The example opens in **Photo** and starts the preview automatically after camera access is granted. The viewfinder fills the window above the capture controls, with **Preview settings** in the upper corner. Tap or swipe the mode picker to switch modes. In **Photo**, press the white shutter to capture and use the photo icon to review or save the latest image. In **Video**, press the red shutter and allow microphone access to start recording. The recording badge shows the recorded video duration in whole seconds. Use the control to the left of the shutter to pause or resume. Press the shutter again to finalize the MP4 with microphone audio, then select **Save video** to export it to a location you choose in the system file picker. You can retry if you dismiss the picker. A failed camera session offers **Try again**.
+
+In **Scan**, center a QR code or barcode in the viewfinder. The scanner reads the first result and pauses analysis while it displays the format and value. Select **Copy** to copy the value or **Scan again** to resume. The preview and supported torch controls remain available. Scanning uses the camera's luma plane where available and falls back to copied or converted luma.
 
 On Windows, the backend uses Media Foundation capture and D3D11 preview textures. Camera facing comes from device enclosure metadata; external cameras may have unknown facing and should use the default selection. Still photos use the Capture Engine photo output and WIC to normalize orientation and JPEG quality.
 
