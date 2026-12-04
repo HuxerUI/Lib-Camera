@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <iostream>
 #include <limits>
 #include <thread>
@@ -24,6 +25,123 @@ using huxerui::Size;
 
 void Near(float actual, float expected) {
   Check(std::abs(actual - expected) < 0.001F, "Unexpected preview coordinate.");
+}
+
+void TestAnalysisBackpressure() {
+  using namespace std::chrono_literals;
+  camera::detail::AnalysisHub hub({});
+  const AnalysisConfig config = AnalysisOptions{.preferred_inputs = {AnalysisInput::CopiedLuma}};
+  hub.Begin(1, config);
+  const camera::detail::AnalysisCandidate luma{AnalysisInput::CopiedLuma,
+      {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Retainable, {.cpu_copy = true}}};
+  hub.Configure(1, {{1, {4, 2, {}}, AnalysisDispatch::Worker, {luma}}});
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::vector<std::uint64_t> delivered;
+  bool proceed = false;
+  auto subscribed = hub.Subscribe({}, {.pending_capacity = 3}, [&](const AnalysisFrameView& frame) {
+    std::unique_lock lock(mutex);
+    delivered.push_back(frame.Info().id.sequence);
+    changed.notify_all();
+    if (delivered.size() == 1) changed.wait_for(lock, 3s, [&] { return proceed; });
+  });
+  Check(subscribed.Succeeded(), "An analysis subscription with a bounded queue must succeed.");
+  auto subscription = std::move(subscribed).Value();
+  const auto offer = [&](std::uint32_t captured_sequence) {
+    hub.Offer(1, 1, {}, [](auto& frame, auto) {
+      camera::detail::SetAnalysisBytes(frame, camera::detail::AnalysisImage(AnalysisPixelFormat::Luma8, 4, 2),
+                                       std::make_shared<std::vector<std::byte>>(8), 1);
+    }, captured_sequence);
+  };
+
+  offer(100);
+  {
+    std::unique_lock lock(mutex);
+    Check(changed.wait_for(lock, 3s, [&] { return delivered.size() == 1; }), "The analysis worker did not start.");
+  }
+  offer(101);
+  offer(103);
+  offer(104);
+  offer(105);
+  {
+    std::unique_lock lock(mutex);
+    proceed = true;
+    changed.notify_all();
+    Check(changed.wait_for(lock, 3s, [&] { return delivered.size() == 4; }), "The analysis worker did not resume.");
+    Check(delivered == std::vector<std::uint64_t>{1, 3, 4, 5}, "The latest frame must replace pending work when the pool is full.");
+  }
+  Check(subscription.Stats().pending_replaced == 1, "The replaced analysis frame must be counted.");
+  Check(subscription.Stats().platform_dropped == 1, "Platform frame gaps must be counted separately from replacement.");
+  subscription.Cancel();
+  offer(106);
+}
+
+void TestAnalysisSameSampleAndScopedRelease() {
+  using namespace std::chrono_literals;
+  using camera::detail::AnalysisCandidate;
+  using camera::detail::AnalysisSource;
+  const AnalysisCandidate luma{AnalysisInput::DirectLuma,
+      {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Scoped, {}}};
+  const AnalysisCandidate gpu{AnalysisInput::DirectGpu,
+      {AnalysisAccess::Gpu, AnalysisPixelFormat::NV12, AnalysisGpuInterop::Metal, AnalysisRetention::Retainable, {}}};
+  AnalysisOutputRequest together{.id = 10, .representations = {
+      {AnalysisAccess::Cpu, {AnalysisPixelFormat::Luma8}, {}, AnalysisRetention::Scoped, {}},
+      {AnalysisAccess::Gpu, {AnalysisPixelFormat::NV12}, {AnalysisGpuInterop::Metal}, AnalysisRetention::Retainable, {}}}};
+  camera::detail::AnalysisHub hub({});
+  const AnalysisConfig config = AdvancedAnalysisOptions{.preferred_profiles = {{{together}}}};
+  hub.Begin(1, config);
+  hub.Configure(1, {{1, {4, 2, {}}, AnalysisDispatch::Worker, {luma}},
+                    {2, {4, 2, {}}, AnalysisDispatch::Worker, {gpu}}});
+  Check(hub.Status().state == AnalysisState::Unavailable, "Independent streams cannot satisfy a same-sample output.");
+
+  std::optional<AnalysisFrameLease> retained;
+  std::shared_ptr<const void> submission;
+  std::shared_ptr<int> borrowed = std::make_shared<int>(1);
+  std::weak_ptr<int> lifetime = borrowed;
+  auto subscribed = hub.Subscribe(10, {}, [&](const AnalysisFrameView& frame) {
+    Check(frame.Gpu() != nullptr, "The selected output must deliver the GPU representation.");
+    auto all = frame.TryRetain();
+    Check(!all.Succeeded(), "A scoped CPU view must not become a retained lease.");
+    auto only_gpu = frame.TryRetain(AnalysisAccess::Gpu);
+    Check(only_gpu.Succeeded(), "The independent representation must be retainable.");
+    retained.emplace(std::move(only_gpu).Value());
+    submission = camera::detail::AnalysisGpuAccess::HoldForSubmission(*frame.Gpu());
+  });
+  Check(subscribed.Succeeded(), "An advanced subscription can wait for negotiation.");
+  auto subscription = std::move(subscribed).Value();
+  hub.Configure(1, {{1, {4, 2, {}}, AnalysisDispatch::ProducerGpu, {luma, gpu}}});
+  hub.Offer(1, 1, 15ns, [&](auto& frame, auto) {
+    frame.map_cpu = [owned = borrowed](const AnalysisCpuVisitor&) { return AnalysisResult<void>::Success(); };
+    frame.gpu = camera::detail::AnalysisGpuData{
+        camera::detail::AnalysisImage(AnalysisPixelFormat::NV12, 4, 2), AnalysisGpuInterop::Metal, std::make_shared<int>(2)};
+  });
+  borrowed.reset();
+  Check(retained && retained->View().Gpu(), "The GPU lease must survive the callback.");
+  Check(submission && lifetime.expired(), "A GPU-only lease and submission must release any scoped CPU mapping.");
+  hub.SetState(AnalysisState::Stopping);
+  hub.DrainScopedFrames(1);
+  hub.Begin(2, config);
+  Check(retained->View().Info().capture_time->timestamp == 15ns,
+        "The retained frame must preserve its timestamp across generations.");
+  subscription.Cancel();
+  Check(subscription.Status().state == AnalysisSubscriptionState::Closed, "An idle subscription must cancel immediately.");
+}
+
+void TestAnalysisPhysicalPreferences() {
+  using camera::detail::AnalysisCandidate;
+  using camera::detail::AnalysisSource;
+  const AnalysisCandidate direct_luma{AnalysisInput::DirectLuma,
+      {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Scoped, {}}};
+  const AnalysisCandidate converted_luma{AnalysisInput::ConvertedLuma,
+      {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Retainable, {.cpu_copy = true, .conversion = true}}};
+  const std::array alternatives{AnalysisSource{1, {}, AnalysisDispatch::Worker, {direct_luma}},
+                                AnalysisSource{2, {}, AnalysisDispatch::Worker, {converted_luma}}};
+  camera::detail::AnalysisHub hub({});
+  hub.Begin(1, AnalysisOptions{.preferred_inputs = {AnalysisInput::ConvertedLuma, AnalysisInput::DirectLuma}});
+  Check(hub.PreferredSource(1, alternatives) == 2, "Physical formats must follow analysis input preferences.");
+  hub.Begin(2, AnalysisOptions{.preferred_inputs = {AnalysisInput::DirectLuma, AnalysisInput::ConvertedLuma}});
+  Check(hub.PreferredSource(2, alternatives) == 1, "Changing input order must change the preferred physical source.");
 }
 
 void TestGeometry() {
@@ -666,6 +784,9 @@ void TestPhotoRequests() {
 
 int main() {
   try {
+    TestAnalysisBackpressure();
+    TestAnalysisSameSampleAndScopedRelease();
+    TestAnalysisPhysicalPreferences();
     TestGeometry();
     TestFrameProcessorFactory();
     TestOutputCrop();

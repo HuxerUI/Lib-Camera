@@ -255,11 +255,29 @@ void CameraSessionData::BeginPhoto(PhotoOptions options, const std::shared_ptr<P
   }
 }
 
+AnalysisHub& CameraSessionData::EnsureAnalysis() {
+  if (!analysis) {
+    analysis = std::make_shared<AnalysisHub>([weak = weak_from_this(), scope = tasks] {
+      scope.Post([weak] {
+        if (auto owner = weak.lock(); owner && !owner->closed) {
+          auto analysis_status = owner->analysis->Status();
+          if (owner->status->analysis == analysis_status) return;
+          CameraStatus current = owner->status;
+          current.analysis = std::move(analysis_status);
+          owner->status = std::move(current);
+        }
+      });
+    });
+  }
+  return *analysis;
+}
+
 void CameraSessionData::Publish(SessionState state) {
   status = CameraStatus{.state = state,
                         .error = state == SessionState::Failed ? failure : std::nullopt,
                         .capturing_photo = photo && state != SessionState::Closed,
-                        .recording_video = recording && state != SessionState::Closed};
+                        .recording_video = recording && state != SessionState::Closed,
+                        .analysis = analysis ? analysis->Status() : AnalysisStatus{}};
 }
 
 void CameraSessionData::Update(CameraOptions options, bool is_background) {
@@ -289,10 +307,35 @@ void CameraSessionData::Reconcile() {
       failure = CameraError{CameraErrorCode::ConfigurationFailed, "The preferred camera frame rate must be positive and finite."};
     }
   }
-  const bool configuration_changed = desired != opened;
+  bool configuration_changed = desired != opened;
+  if ((analysis || desired.analysis) && engaged && desired.active && !background && !failure) {
+    auto& output = EnsureAnalysis();
+    auto base_options = desired;
+    base_options.analysis = opened.analysis;
+    bool analysis_only = base_options == opened && desired.analysis != opened.analysis;
+    if (analysis_only && desired.analysis && opened.analysis && output.Reconfigure(*desired.analysis)) {
+      opened.analysis = desired.analysis;
+      configuration_changed = false;
+      analysis_only = false;
+    }
+    // Preserve the recording's capture binding when an analysis-only change needs a reopen.
+    const bool defer = analysis_only && static_cast<bool>(recording);
+    const auto analysis_status = output.Status();
+    output.SetReconfigurationPending(defer);
+    if (defer) {
+      if (!desired.analysis) output.SetState(AnalysisState::Disabled);
+      configuration_changed = false;
+    } else if (!configuration_changed && opened.analysis && analysis_status.state == AnalysisState::Disabled) {
+      output.SetState(AnalysisState::Negotiating);
+    }
+  }
   if (!desired.active || background || failure ||
       ((engaged || status->state == SessionState::Starting) && configuration_changed)) {
     const auto stopping_generation = ++generation;
+    if (analysis) {
+      const bool reconfiguring = engaged && configuration_changed && desired.active && !background && !failure;
+      analysis->SetState(reconfiguring ? AnalysisState::Reconfiguring : AnalysisState::Stopping);
+    }
     permission_check.Cancel();
     InterruptPhoto();
     InterruptControls();
@@ -321,12 +364,14 @@ void CameraSessionData::Reconcile() {
     return;
   }
   opened = desired;
-  Publish(SessionState::Starting);
   const auto opening_generation = ++generation;
+  if (opened.analysis || analysis) EnsureAnalysis().Begin(opening_generation, opened.analysis);
+  Publish(SessionState::Starting);
   const auto weak = weak_from_this();
-  permission_check = tasks.Launch([weak, app = application, opening_generation]() -> Task<void> {
+  permission_check = tasks.Launch([weak, app = application, opening_generation,
+                                   authorizes = backend->AuthorizesOnStart()]() -> Task<void> {
     try {
-      const auto permission = co_await app.CheckPermissionAsync(Permission::Camera);
+      const auto permission = authorizes ? PermissionStatus::Granted : co_await app.CheckPermissionAsync(Permission::Camera);
       auto self = weak.lock();
       if (!self || self->closed || self->generation != opening_generation) {
         co_return;
@@ -336,7 +381,8 @@ void CameraSessionData::Reconcile() {
         self->Settle();
         co_return;
       }
-      self->frames = std::make_shared<FramePipeline>(self->opened);
+      self->frames = std::make_shared<FramePipeline>(self->opened,
+          self->opened.analysis ? self->analysis : nullptr, opening_generation);
       self->backend->SetFramePipeline(self->frames);
       self->engaged = true;
       auto changed = [weak, scope = self->tasks, opening_generation](CameraStatus value, Rect source_crop) {
@@ -351,11 +397,16 @@ void CameraSessionData::Reconcile() {
           } else {
             const auto previous = owner->status->state;
             if (value.state == SessionState::Suspended) {
+              if (owner->opened.analysis) owner->analysis->SetState(AnalysisState::Suspended);
               value.capture_format.reset();
               owner->InterruptPhoto();
               owner->InterruptControls();
               owner->StopRecording();
+            } else if (value.state == SessionState::Running && previous == SessionState::Suspended &&
+                       owner->opened.analysis) {
+              owner->analysis->SetState(AnalysisState::Negotiating);
             }
+            if (owner->analysis) value.analysis = owner->analysis->Status();
             value.capturing_photo = static_cast<bool>(owner->photo);
             value.recording_video = static_cast<bool>(owner->recording);
             value.recording_paused = value.recording_video && owner->status->recording_paused;
@@ -394,6 +445,16 @@ void CameraSessionData::Settle() {
   if (backend) backend->SetFramePipeline({});
   frames.reset();
   opened = {};
+  if (desired.analysis || analysis) {
+    auto& output = EnsureAnalysis();
+    output.SetReconfigurationPending(false);
+    if (desired.analysis && failure) {
+      output.SetState(AnalysisState::Unavailable,
+                      AnalysisError{AnalysisErrorCode::CaptureFailed, failure->message});
+    } else {
+      output.SetState(desired.analysis ? AnalysisState::Suspended : AnalysisState::Disabled);
+    }
+  }
   Publish(failure ? SessionState::Failed
                   : (desired.active && background ? SessionState::Suspended : SessionState::Stopped));
 }
@@ -403,6 +464,7 @@ void CameraSessionData::Close() {
     return;
   }
   closed = true;
+  if (analysis) analysis->Close();
   ++generation;
   permission_check.Cancel();
   InterruptPhoto();
@@ -416,6 +478,7 @@ void CameraSessionData::Close() {
   frames.reset();
   opened = {};
   desired.frame_processor_factory.reset();
+  desired.analysis.reset();
 }
 
 Task<CameraResult<ImageAsset>> CapturePhoto(std::shared_ptr<CameraSessionData> owner, PhotoOptions options) {
@@ -592,6 +655,22 @@ void CameraSession::Retry() const {
     data_->failure.reset();
     data_->Reconcile();
   }
+}
+
+AnalysisOutputStatus CameraSession::AnalysisOutputs() const {
+  return data_->analysis ? data_->analysis->Outputs() : AnalysisOutputStatus{};
+}
+
+AnalysisResult<AnalysisSubscription> CameraSession::SubscribeAnalysis(AnalysisFrameCallback on_frame) const {
+  if (data_->closed)
+    return AnalysisResult<AnalysisSubscription>::Failure({AnalysisErrorCode::Interrupted, "The camera session is closed."});
+  return data_->EnsureAnalysis().Subscribe({}, {}, std::move(on_frame));
+}
+
+AnalysisResult<AnalysisSubscription> CameraSession::SubscribeAnalysis(AnalysisSubscriptionOptions options) const {
+  if (data_->closed)
+    return AnalysisResult<AnalysisSubscription>::Failure({AnalysisErrorCode::Interrupted, "The camera session is closed."});
+  return data_->EnsureAnalysis().Subscribe(options.output, options.delivery, std::move(options.on_frame));
 }
 
 Task<CameraResult<void>> CameraSession::SetZoomRatioAsync(float ratio) const {

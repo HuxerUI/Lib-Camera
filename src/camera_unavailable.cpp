@@ -15,6 +15,7 @@ std::optional<Rect> TextureResizer::Resize(PreviewOutput&, std::uint32_t, std::u
 
 namespace {
 
+#if !defined(__linux__) && !defined(__EMSCRIPTEN__)
 class UnavailableCamera final : public CameraBackend {
 public:
   void Start(std::optional<Facing>, std::optional<std::string>, CapturePreferences, StatusCallback changed) override {
@@ -30,6 +31,8 @@ public:
   }
 };
 
+#endif
+
 Task<CameraResult<void>> UnavailableRecording() {
   co_return CameraResult<void>::Failure(
       {CameraErrorCode::Unavailable, "Camera recording is not implemented on this platform."});
@@ -37,6 +40,7 @@ Task<CameraResult<void>> UnavailableRecording() {
 
 } // namespace
 
+#if !defined(__linux__) && !defined(__EMSCRIPTEN__)
 void InstallPlatformCamera(ApplicationContext& context) {
   context.RegisterPlatformModule<std::shared_ptr<CameraBackend>>(
       camera_module_name, [](UiWindow&) -> std::shared_ptr<CameraBackend> {
@@ -44,6 +48,8 @@ void InstallPlatformCamera(ApplicationContext& context) {
       }
   );
 }
+
+#endif
 
 void FramePipeline::OfferRecordingFrame(const PreviewOutput&, std::chrono::nanoseconds,
                                         std::optional<std::chrono::nanoseconds>) {}

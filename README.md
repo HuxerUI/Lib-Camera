@@ -4,7 +4,12 @@ Camera preview, frame processing, JPEG photo capture, and video recording with o
 
 Use `UseCamera` to control a camera session, `CameraPreview` to display it, and `CapturePhotoAsync` to take photos. Multiple previews can share one session with independent fitting and mirroring. Preview frames update without recomposing the UI on every frame.
 
-Linux and Web capture are not supported; capture requests report `CameraErrorCode::Unavailable`.
+Linux (V4L2) and Web (getUserMedia and WebCodecs) provide camera preview and analysis. Still photos and recording
+are available on Android, iOS, macOS, and Windows.
+
+The optional [analysis output](docs/camera-analysis-design.md) provides read-only CPU planes or compatible platform
+GPU frames. Set `CameraOptions::analysis` and subscribe with `CameraSession::SubscribeAnalysis`. Each backend
+reports the negotiated input and any fallback.
 
 ## Installation
 

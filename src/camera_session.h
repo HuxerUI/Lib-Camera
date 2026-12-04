@@ -11,6 +11,7 @@
 
 namespace huxerui::camera::detail {
 
+class AnalysisHub;
 class CameraBackend;
 class FramePipeline;
 class VideoRecording;
@@ -28,6 +29,7 @@ struct CameraSessionData : std::enable_shared_from_this<CameraSessionData> {
   CameraOptions opened;
   Rect preview_source_crop;
   std::shared_ptr<FramePipeline> frames;
+  std::shared_ptr<AnalysisHub> analysis;
   std::shared_ptr<VideoRecording> recording;
   std::chrono::microseconds completed_recording_duration{};
   std::optional<CameraError> failure;
@@ -58,6 +60,7 @@ struct CameraSessionData : std::enable_shared_from_this<CameraSessionData> {
   void SetRecordingPaused(bool paused);
   void StopRecording();
   void BeginPhoto(PhotoOptions options, const std::shared_ptr<PhotoRequest>& request);
+  AnalysisHub& EnsureAnalysis();
   void Publish(SessionState state);
   void Update(CameraOptions options, bool is_background);
   void Reconcile();

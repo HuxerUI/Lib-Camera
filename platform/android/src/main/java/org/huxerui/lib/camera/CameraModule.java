@@ -35,6 +35,7 @@ import androidx.camera.core.FocusMeteringResult;
 import androidx.camera.core.Preview;
 import androidx.camera.core.ResolutionInfo;
 import androidx.camera.core.SessionConfig;
+import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageCapture;
 import androidx.camera.core.ImageCaptureException;
 import androidx.camera.core.ImageProxy;
@@ -70,6 +71,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class CameraModule implements HuxerUIPlatformModule.Factory {
+    private static native void offerAnalysisImage(long frames, int width, int height, int rotation, long timestamp,
+                                                  int left, int top, int right, int bottom,
+                                                  ByteBuffer[] planes, int[] rowStrides, int[] pixelStrides);
     @androidx.camera.camera2.interop.ExperimentalCamera2Interop
     private static String cameraId(CameraInfo info) {
         return Camera2CameraInfo.from(info).getCameraId();
@@ -112,6 +116,11 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
         private ProcessCameraProvider provider;
         private Preview preview;
         private ImageCapture photoOutput;
+        private ImageAnalysis analysisOutput;
+        private ExecutorService analysisExecutor;
+        private volatile boolean analysisAccepting;
+        private boolean analysisRequested;
+        private boolean stopping;
         private SessionConfig rateSession;
         private final ExecutorService photoExecutor = Executors.newSingleThreadExecutor();
         private boolean photoPending;
@@ -152,12 +161,13 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
             if (disposed) {
                 result.fail("camera/closed", "The camera session is closed.", PlatformPayload.nullValue());
             } else if (method.equals("start")) {
-                if (active || photoPending || !outputs.isEmpty() || frameThreadStopping) {
+                if (active || stopping || photoPending || !outputs.isEmpty() || frameThreadStopping) {
                     result.fail("camera/busy", "The previous camera output is still stopping.", PlatformPayload.nullValue());
                     return null;
                 }
                 run = arguments.requireField("run").requireInt64();
                 frames = arguments.requireField("frames").requireInt64();
+                analysisRequested = arguments.requireField("analysisYuv").requireBoolean();
                 PlatformPayload requested = arguments.requireField("facing");
                 PlatformPayload id = arguments.requireField("deviceId");
                 long width = arguments.requireField("captureWidth").requireInt64();
@@ -285,6 +295,12 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
                     .setTargetRotation(displayRotation()).build();
             bindOutputs(selected, width, height);
             if (fps != null) applyFrameRate(selected, fps, width != 0);
+            if (analysisOutput != null) {
+                if (analysisExecutor == null) analysisExecutor = Executors.newSingleThreadExecutor();
+                analysisAccepting = true;
+                long pipeline = frames;
+                analysisOutput.setAnalyzer(analysisExecutor, image -> deliverAnalysisImage(pipeline, image));
+            }
             preview.setSurfaceProvider(executor, request -> {
                 if (!active || token != generation) {
                     request.willNotProvideSurface();
@@ -380,9 +396,56 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
                     + Math.abs(Math.log((double) longer / Math.max(width, height)));
         }
 
+        private void deliverAnalysisImage(long pipeline, ImageProxy image) {
+            try (ImageProxy frame = image) {
+                if (!analysisAccepting || frame.getPlanes().length != 3) return;
+                ImageProxy.PlaneProxy[] planes = frame.getPlanes();
+                ByteBuffer[] buffers = new ByteBuffer[3];
+                int[] rowStrides = new int[3];
+                int[] pixelStrides = new int[3];
+                for (int i = 0; i < planes.length; ++i) {
+                    buffers[i] = planes[i].getBuffer().slice();
+                    rowStrides[i] = planes[i].getRowStride();
+                    pixelStrides[i] = planes[i].getPixelStride();
+                }
+                Rect crop = frame.getCropRect();
+                // The ImageProxy owns the plane buffers until the synchronous JNI call returns.
+                offerAnalysisImage(pipeline, frame.getWidth(), frame.getHeight(),
+                        frame.getImageInfo().getRotationDegrees(), frame.getImageInfo().getTimestamp(),
+                        crop.left, crop.top, crop.right, crop.bottom, buffers, rowStrides, pixelStrides);
+            } catch (RuntimeException error) {
+                if (analysisAccepting) Log.w("HuxerUICamera", "Cannot read an analysis sample.", error);
+            }
+        }
+
+        private UseCase[] useCases(Preview output) {
+            ArrayList<UseCase> cases = new ArrayList<>();
+            cases.add(output);
+            if (photoOutput != null) cases.add(photoOutput);
+            if (analysisOutput != null) cases.add(analysisOutput);
+            return cases.toArray(new UseCase[0]);
+        }
+
         private void bindOutputs(CameraInfo selected, long width, long height) {
             preview = makePreview(width, height, null);
             CameraSelector selector = selected.getCameraSelector();
+            if (analysisRequested) {
+                analysisOutput = new ImageAnalysis.Builder()
+                        .setTargetRotation(displayRotation())
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                        .setResolutionSelector(new ResolutionSelector.Builder()
+                                .setResolutionStrategy(new ResolutionStrategy(new Size(640, 480),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)).build())
+                        .build();
+                try {
+                    camera = provider.bindToLifecycle(this, selector, useCases(preview));
+                    return;
+                } catch (IllegalArgumentException unsupported) {
+                    provider.unbind(useCases(preview));
+                    analysisOutput = null;
+                }
+            }
             try {
                 camera = provider.bindToLifecycle(this, selector, preview, photoOutput);
                 return;
@@ -416,7 +479,7 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
             ResolutionInfo resolution = preview.getResolutionInfo();
             if (keepSize && resolution == null) return;
             Preview candidate = makePreview(0, 0, keepSize ? resolution.getResolution() : null);
-            UseCase[] useCases = photoOutput == null ? new UseCase[]{candidate} : new UseCase[]{candidate, photoOutput};
+            UseCase[] useCases = useCases(candidate);
             Range<Integer> range = null;
             try {
                 double bestDistance = Double.POSITIVE_INFINITY;
@@ -440,16 +503,14 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
             if (range == null) return;
             SessionConfig config = new SessionConfig.Builder(useCases).setFrameRateRange(range).build();
             CameraSelector selector = selected.getCameraSelector();
-            if (photoOutput != null) provider.unbind(preview, photoOutput);
-            else provider.unbind(preview);
+            provider.unbind(useCases(preview));
             try {
                 camera = provider.bindToLifecycle(this, selector, config);
                 preview = candidate;
                 rateSession = config;
             } catch (IllegalArgumentException unsupported) {
                 provider.unbind(config);
-                camera = photoOutput == null ? provider.bindToLifecycle(this, selector, preview)
-                        : provider.bindToLifecycle(this, selector, preview, photoOutput);
+                camera = provider.bindToLifecycle(this, selector, useCases(preview));
             }
         }
 
@@ -760,6 +821,8 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
         }
 
         private void stop() {
+            if (stopping) return;
+            stopping = true;
             active = false;
             opened = false;
             supportsPointControl = false;
@@ -782,6 +845,20 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
             torchObserver = null;
             cameraObserver = null;
             camera = null;
+            for (Output output : outputs) {
+                if (output.gpu != null) output.gpu.pause();
+            }
+            analysisAccepting = false;
+            if (analysisOutput != null && analysisExecutor != null) {
+                analysisOutput.clearAnalyzer();
+                // Unbind on the main thread after queued analyzer calls have closed their images.
+                analysisExecutor.execute(() -> main.post(this::finishStop));
+                return;
+            }
+            finishStop();
+        }
+
+        private void finishStop() {
             lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_STOP);
             if (rateSession != null) {
                 preview.setSurfaceProvider(null);
@@ -789,6 +866,11 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
                 rateSession = null;
                 preview = null;
                 photoOutput = null;
+                analysisOutput = null;
+            }
+            if (analysisOutput != null) {
+                provider.unbind(analysisOutput);
+                analysisOutput = null;
             }
             if (preview != null) {
                 preview.setSurfaceProvider(null);
@@ -806,11 +888,12 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
                     output.release();
                 }
             }
+            stopping = false;
             completeStops();
         }
 
         private void completeStops() {
-            if (active || photoPending || !outputs.isEmpty() || frameThreadStopping) return;
+            if (active || stopping || photoPending || !outputs.isEmpty() || frameThreadStopping) return;
             if (frameThread != null) {
                 frameThreadStopping = true;
                 frameThread.close(() -> main.post(() -> {
@@ -825,6 +908,7 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
             if (disposed) {
                 lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY);
                 photoExecutor.shutdown();
+                if (analysisExecutor != null) analysisExecutor.shutdown();
             }
         }
 
@@ -870,7 +954,9 @@ public final class CameraModule implements HuxerUIPlatformModule.Factory {
         @Override public void onDisplayRemoved(int displayId) {}
         @Override public void onDisplayChanged(int displayId) {
             if (!active || preview == null || preview.getTargetRotation() == displayRotation()) return;
-            preview.setTargetRotation(displayRotation());
+            int rotation = displayRotation();
+            preview.setTargetRotation(rotation);
+            if (analysisOutput != null) analysisOutput.setTargetRotation(rotation);
         }
 
         private final class Output {

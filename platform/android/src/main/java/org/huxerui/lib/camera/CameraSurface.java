@@ -236,7 +236,7 @@ final class CameraSurface {
         GLES20.glDisableVertexAttribArray(position);
         if (GLES20.glGetError() != GLES20.GL_NO_ERROR) throw new IllegalStateException("Cannot draw the camera frame.");
         // JNI publishes and processes the frame while its capture EGL context is current.
-        return processFrame(output, textures[1], timestamp);
+        return processFrame(output, textures[1], timestamp, textures[0], sourceWidth, sourceHeight, transform);
     }
 
     PointF bufferPoint(float x, float y) {
@@ -295,6 +295,7 @@ final class CameraSurface {
 
     private static native long createOutput(long frames, int[] renderSize, int rotation, boolean mirrored,
                                             boolean realtimeTimestamps);
-    private static native PlatformPayload processFrame(long output, int texture, long timestamp);
+    private static native PlatformPayload processFrame(long output, int texture, long timestamp, int sourceTexture,
+                                                       int sourceWidth, int sourceHeight, float[] transform);
     private static native void finishOutput(long output);
 }

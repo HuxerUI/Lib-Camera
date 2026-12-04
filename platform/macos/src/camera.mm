@@ -9,6 +9,7 @@
 
 #include <huxerui/macos/external_texture.h>
 
+#include "camera_analysis_apple.h"
 #include "camera_internal.h"
 
 #define CAMERA_UNUSED(name) static_cast<void>(name)
@@ -388,6 +389,7 @@ CameraResult<ImageAsset> EncodePhoto(NSData* data, PhotoOptions options, CIConte
       photoOutput_ = nil;
     }
     ConfigureCaptureFormat(device_, preferred);
+    huxerui::camera::detail::ConfigureAppleAnalysis(output_, frames_);
     [output_ setSampleBufferDelegate:self queue:queue_];
     [session_ commitConfiguration];
     __weak HUXCameraCapture* weak = self;
@@ -459,6 +461,9 @@ CameraResult<ImageAsset> EncodePhoto(NSData* data, PhotoOptions options, CIConte
         const auto timestamp = CMTimeConvertScale(host, 1'000'000'000, kCMTimeRoundingMethod_Default);
         if (CMTIME_IS_NUMERIC(timestamp)) synchronized_time = std::chrono::nanoseconds(timestamp.value);
       }
+      huxerui::camera::detail::OfferAppleAnalysis(*frames_, buffer, {width, height, ReadFrameRate(device_)},
+                                                  frame.output,
+                                                  std::chrono::nanoseconds(time.value));
       auto processed = frames_->Process(producer_, std::move(frame.output), std::chrono::nanoseconds(time.value),
                                         width, height, synchronized_time);
       if (!processed.Succeeded()) {
@@ -474,7 +479,8 @@ CameraResult<ImageAsset> EncodePhoto(NSData* data, PhotoOptions options, CIConte
       captureFormat_ = capture_format;
       changed_({.state = SessionState::Running, .actual_facing = facing_, .preview = preview_->output,
                 .can_focus_and_meter = [self supportsPointControl], .capture_format = captureFormat_,
-                .actual_device_id = deviceId_}, preview_->source_crop);
+                .actual_device_id = deviceId_, .preview_geometry_revision = preview_->preview_geometry_revision},
+               preview_->source_crop);
     }
   } catch (const std::exception& error) {
     [self fail:CameraErrorCode::CaptureFailed message:[NSString stringWithUTF8String:error.what()]];

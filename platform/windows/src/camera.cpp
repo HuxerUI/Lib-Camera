@@ -1,10 +1,12 @@
 #include "camera_windows.h"
+#include "analysis_d3d11.h"
 
 #include <huxerui/windows/external_texture.h>
 
 #include <windows.h>
 #include <cfgmgr32.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <ks.h>
 #include <ksmedia.h>
 #include <mfapi.h>
@@ -18,6 +20,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -202,6 +205,28 @@ public:
     silent_ = true;
   }
 
+  HRESULT EnableReporting() {
+    std::lock_guard lock(mutex_);
+    if (SUCCEEDED(failure_)) silent_ = false;
+    return failure_;
+  }
+
+  void VideoSampleReady() {
+    {
+      std::lock_guard lock(mutex_);
+      if (video_sample_ready_) return;
+      video_sample_ready_ = true;
+    }
+    ready_.notify_all();
+  }
+
+  HRESULT WaitForVideoSample() {
+    std::unique_lock lock(mutex_);
+    if (!ready_.wait_for(lock, std::chrono::seconds(5), [&] { return video_sample_ready_ || FAILED(failure_); }))
+      return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    return failure_;
+  }
+
   void ObserveDeviceRemoval(std::wstring link) {
     if (link.empty()) return;
     device_link_ = std::move(link);
@@ -243,6 +268,120 @@ private:
   HRESULT failure_ = S_OK;
   bool reported_ = false;
   bool silent_ = false;
+  bool video_sample_ready_ = false;
+};
+
+constexpr std::uint64_t analysis_stream = 1;
+const AnalysisCandidate converted_luma{AnalysisInput::ConvertedLuma,
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Retainable,
+     {.cpu_copy = true, .conversion = true}}};
+const AnalysisCandidate color_copy{{},
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::BGRA8, {}, AnalysisRetention::Retainable, {.cpu_copy = true}}};
+const AnalysisCandidate gpu_snapshot{AnalysisInput::GpuSnapshot,
+    {AnalysisAccess::Gpu, AnalysisPixelFormat::BGRA8, AnalysisGpuInterop::D3D11, AnalysisRetention::Retainable,
+     {.gpu_copy = true, .upload = true}}};
+
+const AnalysisCandidate direct_gpu{AnalysisInput::DirectGpu,
+    {AnalysisAccess::Gpu, AnalysisPixelFormat::BGRA8, AnalysisGpuInterop::D3D11, AnalysisRetention::Scoped, {}}, true};
+const AnalysisCandidate direct_gpu_opaque{AnalysisInput::DirectGpu,
+    {AnalysisAccess::Gpu, AnalysisPixelFormat::Opaque, AnalysisGpuInterop::D3D11, AnalysisRetention::Scoped, {}}, true};
+
+std::shared_ptr<WindowsAnalysisImage> ReadDxgiSample(IMFSample& sample) {
+  ComPtr<IMFMediaBuffer> buffer;
+  ComPtr<IMFDXGIBuffer> dxgi;
+  if (FAILED(sample.GetBufferByIndex(0, &buffer)) || FAILED(buffer.As(&dxgi))) return {};
+  auto result = std::make_shared<WindowsAnalysisImage>();
+  if (FAILED(dxgi->GetResource(IID_PPV_ARGS(&result->texture))) ||
+      FAILED(dxgi->GetSubresourceIndex(&result->subresource))) return {};
+  result->sample = &sample;
+  return result;
+}
+
+const AnalysisCandidate direct_luma{AnalysisInput::DirectLuma,
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Scoped, {}}, true};
+const AnalysisCandidate direct_nv12{{},
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::NV12, {}, AnalysisRetention::Scoped, {}}, true};
+const AnalysisCandidate copied_luma{AnalysisInput::CopiedLuma,
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Retainable, {.cpu_copy = true}}};
+const AnalysisCandidate readback_luma{{},
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Retainable, {.cpu_copy = true, .readback = true}}};
+const AnalysisCandidate direct_gpu_nv12{AnalysisInput::DirectGpu,
+    {AnalysisAccess::Gpu, AnalysisPixelFormat::NV12, AnalysisGpuInterop::D3D11, AnalysisRetention::Scoped, {}}, true};
+
+AnalysisCandidate Readback(AnalysisCandidate candidate) {
+  candidate.input.reset();
+  candidate.representation.transfers.readback = true;
+  return candidate;
+}
+
+AnalysisCandidate Nv12Snapshot(bool dxgi) {
+  auto candidate = gpu_snapshot;
+  candidate.representation.transfers.conversion = true;
+  return dxgi ? Readback(candidate) : candidate;
+}
+
+enum class PreviewPlan : std::uint64_t { Rgb32, Nv12, DxgiRgb32, DxgiNv12 };
+
+PreviewPlan SelectPreviewPlan(FramePipeline& pipeline, bool allow_dxgi) {
+  using enum PreviewPlan;
+  const auto id = [](PreviewPlan plan) { return static_cast<std::uint64_t>(plan); };
+  auto* analysis = pipeline.Analysis();
+  if (!analysis) return Rgb32;
+  std::vector<AnalysisSource> plans{{id(Rgb32), {}, AnalysisDispatch::Worker, {converted_luma, color_copy, gpu_snapshot}}};
+  if (pipeline.AllowsAnalysisSourceFormat()) {
+    plans.push_back({id(Nv12), {}, AnalysisDispatch::Worker, {direct_luma, direct_nv12, copied_luma, Nv12Snapshot(false)}});
+  }
+  if (allow_dxgi) {
+    auto snapshot = gpu_snapshot;
+    snapshot.representation.transfers.upload = false;
+    plans.push_back({id(DxgiRgb32), {}, AnalysisDispatch::Worker,
+                     {direct_gpu, direct_gpu_opaque, snapshot, Readback(converted_luma), Readback(color_copy)}});
+    if (pipeline.AllowsAnalysisSourceFormat()) {
+      plans.push_back({id(DxgiNv12), {}, AnalysisDispatch::Worker, {direct_gpu_nv12, readback_luma, Nv12Snapshot(true)}});
+    }
+  }
+  return static_cast<PreviewPlan>(analysis->PreferredSource(pipeline.AnalysisRun(), plans).value_or(id(Rgb32)));
+}
+
+class Nv12Mapping final {
+public:
+  Nv12Mapping(IMFMediaBuffer& buffer, LONG stride, UINT width, UINT height)
+      : buffer_(buffer), stride_(stride) {
+    BYTE* allocation = nullptr;
+    BYTE* first = nullptr;
+    DWORD length = 0;
+    if (SUCCEEDED(buffer_.QueryInterface(IID_PPV_ARGS(&image_)))) {
+      locked_ = SUCCEEDED(image_->Lock2DSize(MF2DBuffer_LockFlags_Read, &first, &stride_, &allocation, &length));
+    } else {
+      locked_ = SUCCEEDED(buffer_.Lock(&first, nullptr, &length));
+      allocation = first;
+    }
+    if (!locked_ || !first || !allocation || first < allocation || stride_ <= 0 ||
+        static_cast<UINT>(stride_) < width || width % 2 || height % 2 || !height) return;
+    const auto offset = static_cast<std::size_t>(first - allocation);
+    const auto y_size = static_cast<std::size_t>(stride_) * height;
+    const auto uv_size = static_cast<std::size_t>(stride_) * (height / 2 - 1) + width;
+    if (offset > length || y_size + uv_size > length - offset) return;
+    const auto* address = reinterpret_cast<const std::byte*>(first);
+    planes[0] = {{address, y_size}, 0, stride_, 1, width, height, 8, 0};
+    planes[1] = {{address + y_size, uv_size}, 0, stride_, 2, width / 2, height / 2, 8, 0};
+  }
+
+  ~Nv12Mapping() {
+    if (!locked_) return;
+    if (image_) image_->Unlock2D();
+    else buffer_.Unlock();
+  }
+
+  std::array<AnalysisPlaneView, 2> planes{};
+  Nv12Mapping(const Nv12Mapping&) = delete;
+  Nv12Mapping& operator=(const Nv12Mapping&) = delete;
+
+private:
+  IMFMediaBuffer& buffer_;
+  ComPtr<IMF2DBuffer2> image_;
+  LONG stride_;
+  bool locked_ = false;
 };
 
 class PreviewFrames final : public Callback<IMFCaptureEngineOnSampleCallback> {
@@ -251,7 +390,21 @@ public:
   ComPtr<CaptureEvents> events;
 
   void Configure(CaptureFormat capture_format, LONG stride, PreviewRotation rotation, std::optional<Facing> facing,
-                 std::optional<std::string> device_id, std::shared_ptr<FramePipeline> pipeline) {
+                 std::optional<std::string> device_id, std::shared_ptr<FramePipeline> pipeline, ID3D11Device* capture_device,
+                 bool nv12, IMFMediaType& media_type) {
+    nv12_ = nv12;
+    if (nv12) {
+      switch (MFGetAttributeUINT32(&media_type, MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_Unknown)) {
+        case MFNominalRange_0_255: range_ = media::ColorRange::Full; break;
+        case MFNominalRange_16_235: range_ = media::ColorRange::Limited; break;
+      }
+      switch (MFGetAttributeUINT32(&media_type, MF_MT_YUV_MATRIX, MFVideoTransferMatrix_Unknown)) {
+        case MFVideoTransferMatrix_BT601: matrix_ = media::ColorMatrix::BT601; break;
+        case MFVideoTransferMatrix_BT709: matrix_ = media::ColorMatrix::BT709; break;
+        case MFVideoTransferMatrix_BT2020_10:
+        case MFVideoTransferMatrix_BT2020_12: matrix_ = media::ColorMatrix::BT2020; break;
+      }
+    }
     const auto width = capture_format.pixel_width;
     const auto height = capture_format.pixel_height;
     width_ = width;
@@ -264,8 +417,13 @@ public:
     pipeline_ = std::move(pipeline);
     if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
       throw E_INVALIDARG;
-    Require(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                               nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_));
+    if (capture_device) {
+      device_ = capture_device;
+      device_->GetImmediateContext(&context_);
+    } else {
+      Require(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                 nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_));
+    }
     producer_.resizer.SetContext(*context_.Get());
     D3D11_TEXTURE2D_DESC description{};
     description.Width = width;
@@ -288,49 +446,80 @@ public:
     if (!lock || finished_)
       return S_OK;
     try {
-      ComPtr<IMFMediaBuffer> buffer;
-      Require(sample->ConvertToContiguousBuffer(&buffer));
-      ComPtr<IMF2DBuffer2> image;
-      BYTE* bytes = nullptr;
-      LONG stride = stride_;
-      if (SUCCEEDED(buffer.As(&image))) {
-        BYTE* allocation = nullptr;
-        DWORD length = 0;
-        Require(image->Lock2DSize(MF2DBuffer_LockFlags_Read, &bytes, &stride, &allocation, &length));
-        const auto row_size = static_cast<std::size_t>(std::abs(static_cast<long long>(stride)));
-        const auto offset = static_cast<std::size_t>(bytes - allocation);
-        const auto tail = row_size * (height_ - 1);
-        const bool valid = row_size >= static_cast<std::size_t>(width_) * 4 && offset <= length &&
-            (stride < 0 ? offset >= tail && length - offset >= static_cast<std::size_t>(width_) * 4
-                        : length - offset >= tail + static_cast<std::size_t>(width_) * 4);
-        try {
-          if (valid)
-            Upload(bytes, stride);
-        } catch (...) {
-          image->Unlock2D();
-          throw;
+      const bool analyzing = pipeline_ && pipeline_->Analysis();
+      const auto dxgi = analyzing ? ReadDxgiSample(*sample) : nullptr;
+      bool gpu_preview = false;
+      if (!nv12_ && dxgi && !pipeline_->Analysis()->AcceptsCandidate(pipeline_->AnalysisRun(), Readback(converted_luma)) &&
+          !pipeline_->Analysis()->AcceptsCandidate(pipeline_->AnalysisRun(), Readback(color_copy))) {
+        D3D11_TEXTURE2D_DESC format{};
+        dxgi->texture->GetDesc(&format);
+        ComPtr<ID3D11Device> device;
+        dxgi->texture->GetDevice(&device);
+        if (device.Get() == device_.Get() && format.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            format.Width == width_ && format.Height == height_ && format.SampleDesc.Count == 1) {
+          context_->CopySubresourceRegion(upload_.Get(), 0, 0, 0, 0, dxgi->texture.Get(), dxgi->subresource, nullptr);
+          texture->Publish({upload_.Get(), windows::D3D11Texture::Alpha::Opaque});
+          if (running_) OfferRgb32(*sample, nullptr, 0, dxgi);
+          gpu_preview = true;
         }
-        image->Unlock2D();
-        if (!valid)
-          throw E_INVALIDARG;
-      } else {
-        DWORD length = 0;
-        Require(buffer->Lock(&bytes, nullptr, &length));
-        const auto row = static_cast<std::size_t>(std::abs(static_cast<long long>(stride)));
-        const bool valid = row >= static_cast<std::size_t>(width_) * 4 &&
-                           length >= row * (height_ - 1) + static_cast<std::size_t>(width_) * 4;
-        try {
-          if (valid)
-            Upload(stride < 0 ? bytes + row * (height_ - 1) : bytes, stride);
-        } catch (...) {
-          buffer->Unlock();
-          throw;
-        }
-        buffer->Unlock();
-        if (!valid)
-          throw E_INVALIDARG;
       }
-      texture->Publish({upload_.Get(), windows::D3D11Texture::Alpha::Opaque});
+      if (nv12_) {
+        ComPtr<IMFMediaBuffer> buffer;
+        Require(sample->GetBufferByIndex(0, &buffer));
+        UploadNv12(*buffer.Get());
+        texture->Publish({upload_.Get(), windows::D3D11Texture::Alpha::Opaque});
+        if (running_) OfferNv12(*sample, buffer, dxgi);
+      } else if (!gpu_preview) {
+        const auto accept = [&](const BYTE* bytes, LONG stride) {
+          Upload(bytes, stride);
+          if (!analyzing) return;
+          texture->Publish({upload_.Get(), windows::D3D11Texture::Alpha::Opaque});
+          if (running_) OfferRgb32(*sample, bytes, stride, dxgi);
+        };
+        ComPtr<IMFMediaBuffer> buffer;
+        Require(sample->ConvertToContiguousBuffer(&buffer));
+        ComPtr<IMF2DBuffer2> image;
+        BYTE* bytes = nullptr;
+        LONG stride = stride_;
+        if (SUCCEEDED(buffer.As(&image))) {
+          BYTE* allocation = nullptr;
+          DWORD length = 0;
+          Require(image->Lock2DSize(MF2DBuffer_LockFlags_Read, &bytes, &stride, &allocation, &length));
+          const auto row_size = static_cast<std::size_t>(std::abs(static_cast<long long>(stride)));
+          const auto offset = static_cast<std::size_t>(bytes - allocation);
+          const auto tail = row_size * (height_ - 1);
+          const bool valid = row_size >= static_cast<std::size_t>(width_) * 4 && offset <= length &&
+              (stride < 0 ? offset >= tail && length - offset >= static_cast<std::size_t>(width_) * 4
+                          : length - offset >= tail + static_cast<std::size_t>(width_) * 4);
+          try {
+            if (valid)
+              accept(bytes, stride);
+          } catch (...) {
+            image->Unlock2D();
+            throw;
+          }
+          image->Unlock2D();
+          if (!valid)
+            throw E_INVALIDARG;
+        } else {
+          DWORD length = 0;
+          Require(buffer->Lock(&bytes, nullptr, &length));
+          const auto row = static_cast<std::size_t>(std::abs(static_cast<long long>(stride)));
+          const bool valid = row >= static_cast<std::size_t>(width_) * 4 &&
+                             length >= row * (height_ - 1) + static_cast<std::size_t>(width_) * 4;
+          try {
+            if (valid)
+              accept(stride < 0 ? bytes + row * (height_ - 1) : bytes, stride);
+          } catch (...) {
+            buffer->Unlock();
+            throw;
+          }
+          buffer->Unlock();
+          if (!valid)
+            throw E_INVALIDARG;
+        }
+        if (!analyzing) texture->Publish({upload_.Get(), windows::D3D11Texture::Alpha::Opaque});
+      }
       if (pipeline_) {
         LONGLONG time = 0;
         Require(sample->GetSampleTime(&time));
@@ -349,10 +538,12 @@ public:
           finished_ = true;
           events->Fail(E_FAIL, processed.Error());
         } else if (processed.Value().output.texture && processed.Value().output != preview_) {
+          preview_revision_ = processed.Value().preview_geometry_revision;
           preview_ = std::move(processed).Value().output;
           if (running_) Publish();
         }
       }
+      if (!running_) events->VideoSampleReady();
     } catch (HRESULT result) {
       events->Fail(result);
     } catch (const std::exception&) {
@@ -382,8 +573,143 @@ public:
 private:
   void Publish() {
     events->Publish({.state = SessionState::Running, .actual_facing = facing_, .preview = preview_,
-                     .capture_format = capture_format_, .actual_device_id = device_id_});
+                     .capture_format = capture_format_, .actual_device_id = device_id_,
+                     .preview_geometry_revision = preview_revision_});
   }
+  void UploadNv12(IMFMediaBuffer& buffer) {
+    const Nv12Mapping mapping(buffer, stride_, width_, height_);
+    if (mapping.planes.front().bytes.empty()) throw E_INVALIDARG;
+    const auto& y_plane = mapping.planes[0];
+    const auto& uv_plane = mapping.planes[1];
+    const bool full = range_ == media::ColorRange::Full;
+    const auto [red, blue] = matrix_ == media::ColorMatrix::BT601 ? std::pair{0.299, 0.114}
+        : matrix_ == media::ColorMatrix::BT2020 ? std::pair{0.2627, 0.0593} : std::pair{0.2126, 0.0722};
+    const double green = 1.0 - red - blue;
+    const double chroma_scale = full ? 256.0 : 256.0 * 255.0 / 224.0;
+    const int blue_u = static_cast<int>(std::lround(chroma_scale * 2.0 * (1.0 - blue)));
+    const int red_v = static_cast<int>(std::lround(chroma_scale * 2.0 * (1.0 - red)));
+    const int green_u = static_cast<int>(std::lround(blue_u * blue / green));
+    const int green_v = static_cast<int>(std::lround(red_v * red / green));
+    pixels_.resize(static_cast<std::size_t>(width_) * height_ * 4);
+    for (UINT y = 0; y < height_; ++y) {
+      const auto* luma = reinterpret_cast<const BYTE*>(y_plane.bytes.data()) + y * y_plane.row_stride;
+      const auto* chroma = reinterpret_cast<const BYTE*>(uv_plane.bytes.data()) + (y / 2) * uv_plane.row_stride;
+      auto* row = pixels_.data() + static_cast<std::size_t>(y) * width_ * 4;
+      for (UINT x = 0; x < width_; ++x) {
+        const int level = full ? luma[x] * 256 : 298 * std::max(0, luma[x] - 16);
+        const int u = chroma[x & ~1u] - 128;
+        const int v = chroma[(x & ~1u) + 1] - 128;
+        row[4 * x] = static_cast<BYTE>(std::clamp((level + blue_u * u + 128) >> 8, 0, 255));
+        row[4 * x + 1] = static_cast<BYTE>(std::clamp((level - green_u * u - green_v * v + 128) >> 8, 0, 255));
+        row[4 * x + 2] = static_cast<BYTE>(std::clamp((level + red_v * v + 128) >> 8, 0, 255));
+        row[4 * x + 3] = 255;
+      }
+    }
+    context_->UpdateSubresource(upload_.Get(), 0, nullptr, pixels_.data(), width_ * 4, 0);
+  }
+
+  void OfferNv12(IMFSample& sample, const ComPtr<IMFMediaBuffer>& buffer,
+                 const std::shared_ptr<WindowsAnalysisImage>& dxgi) {
+    std::vector<AnalysisCandidate> available{Nv12Snapshot(static_cast<bool>(dxgi))};
+    if (dxgi) {
+      available.push_back(direct_gpu_nv12);
+      available.push_back(readback_luma);
+    } else {
+      available.insert(available.end(), {direct_luma, direct_nv12, copied_luma});
+    }
+    pipeline_->ConfigureAnalysisSource({analysis_stream, *capture_format_, AnalysisDispatch::Worker, std::move(available)});
+    LONGLONG ticks = 0;
+    std::optional<std::chrono::nanoseconds> time;
+    if (SUCCEEDED(sample.GetSampleTime(&ticks))) {
+      time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>(ticks));
+    }
+    pipeline_->Analysis()->Offer(pipeline_->AnalysisRun(), analysis_stream, time, [&](auto& frame, auto candidates) {
+      for (const auto& candidate : candidates) {
+        auto image = AnalysisImage(candidate.representation.format, width_, height_, rotation_);
+        const bool rgb = image.format == AnalysisPixelFormat::BGRA8;
+        image.range = rgb ? media::ColorRange::Full : range_;
+        if (!rgb) image.matrix = matrix_;
+        image.preview_mapping = pipeline_->PreviewMapping({.texture = texture, .rotation = rotation_}, width_, height_);
+        if (candidate.representation.access == AnalysisAccess::Gpu) {
+          if (candidate.input == AnalysisInput::DirectGpu) {
+            frame.gpu = AnalysisGpuData{image, AnalysisGpuInterop::D3D11, dxgi};
+          } else if (auto snapshot = texture->AcquireFrame()) {
+            auto resource = std::make_shared<WindowsAnalysisImage>();
+            resource->snapshot = std::move(snapshot);
+            frame.gpu = AnalysisGpuData{image, AnalysisGpuInterop::D3D11, std::move(resource)};
+          }
+        } else if (candidate.representation.transfers.cpu_copy) {
+          const Nv12Mapping mapping(*buffer.Get(), stride_, width_, height_);
+          if (mapping.planes.front().bytes.empty()) return;
+          auto copy = std::make_shared<std::vector<std::byte>>(static_cast<std::size_t>(width_) * height_);
+          for (UINT y = 0; y < height_; ++y)
+            std::memcpy(copy->data() + y * static_cast<std::size_t>(width_),
+                        mapping.planes[0].bytes.data() + y * mapping.planes[0].row_stride, width_);
+          SetAnalysisBytes(frame, image, std::move(copy), 1);
+        } else {
+          frame.map_cpu = [sample = ComPtr<IMFSample>(&sample), buffer, image, stride = stride_](const AnalysisCpuVisitor& visitor) {
+            const Nv12Mapping mapping(*buffer.Get(), stride, image.pixel_width, image.pixel_height);
+            if (mapping.planes.front().bytes.empty())
+              return AnalysisResult<void>::Failure({AnalysisErrorCode::Unavailable, "Cannot map an NV12 camera frame."});
+            visitor(image, std::span(mapping.planes).first(image.format == AnalysisPixelFormat::NV12 ? 2 : 1));
+            return AnalysisResult<void>::Success();
+          };
+        }
+      }
+    });
+  }
+
+  void OfferRgb32(IMFSample& sample, const BYTE* first, LONG stride,
+                  const std::shared_ptr<WindowsAnalysisImage>& dxgi) {
+    auto snapshot = gpu_snapshot;
+    snapshot.representation.transfers.upload = first != nullptr;
+    if (first && dxgi) snapshot = Readback(snapshot);
+    std::vector<AnalysisCandidate> candidates{snapshot};
+    if (first) {
+      candidates.push_back(dxgi ? Readback(converted_luma) : converted_luma);
+      candidates.push_back(dxgi ? Readback(color_copy) : color_copy);
+    }
+    if (dxgi) {
+      D3D11_TEXTURE2D_DESC texture_format{};
+      dxgi->texture->GetDesc(&texture_format);
+      candidates.push_back(texture_format.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? direct_gpu : direct_gpu_opaque);
+    }
+    pipeline_->ConfigureAnalysisSource({analysis_stream, *capture_format_, AnalysisDispatch::Worker, std::move(candidates)});
+    LONGLONG ticks = 0;
+    std::optional<std::chrono::nanoseconds> time;
+    if (SUCCEEDED(sample.GetSampleTime(&ticks))) {
+      time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>(ticks));
+    }
+    pipeline_->Analysis()->Offer(pipeline_->AnalysisRun(), analysis_stream, time, [&](auto& frame, auto candidates) {
+      auto image = AnalysisImage(AnalysisPixelFormat::BGRA8, width_, height_, rotation_);
+      image.preview_mapping = pipeline_->PreviewMapping({.texture = texture, .rotation = rotation_}, width_, height_);
+      for (const auto& candidate : candidates) {
+        if (candidate.input == AnalysisInput::DirectGpu) {
+          auto description = image;
+          description.format = candidate.representation.format;
+          frame.gpu = AnalysisGpuData{description, AnalysisGpuInterop::D3D11, dxgi};
+        } else if (candidate.representation.access == AnalysisAccess::Gpu) {
+          auto snapshot = texture->AcquireFrame();
+          if (snapshot) {
+            auto resource = std::make_shared<WindowsAnalysisImage>();
+            resource->snapshot = std::move(snapshot);
+            frame.gpu = AnalysisGpuData{image, AnalysisGpuInterop::D3D11, std::move(resource)};
+          }
+        } else if (candidate.representation.format == AnalysisPixelFormat::Luma8) {
+          SetAnalysisColorLuma(frame, image, reinterpret_cast<const std::byte*>(first), stride, false);
+        } else {
+          const auto width = static_cast<std::size_t>(width_) * 4;
+          auto copy = std::make_shared<std::vector<std::byte>>(width * height_);
+          for (UINT y = 0; y < height_; ++y)
+            std::memcpy(copy->data() + y * width, first + static_cast<std::ptrdiff_t>(y) * stride, width);
+          SetAnalysisBytes(frame, image, std::move(copy), 4);
+        }
+      }
+    });
+  }
+
   void Upload(const BYTE* first, LONG stride) {
     if (stride < 0) {
       pixels_.resize(static_cast<std::size_t>(width_) * height_ * 4);
@@ -398,13 +724,17 @@ private:
 
   std::mutex mutex_;
   bool finished_ = false;
+  bool nv12_ = false;
   bool running_ = false;
   std::shared_ptr<FramePipeline> pipeline_;
   std::optional<PreviewOutput> preview_;
+  std::optional<std::uint64_t> preview_revision_;
   std::optional<CaptureFormat> capture_format_;
   std::optional<Facing> facing_;
   std::optional<std::string> device_id_;
   PreviewRotation rotation_ = PreviewRotation::R0;
+  media::ColorRange range_ = media::ColorRange::Unknown;
+  media::ColorMatrix matrix_ = media::ColorMatrix::Unknown;
   UINT width_ = 0;
   UINT height_ = 0;
   LONG stride_ = 0;
@@ -555,29 +885,35 @@ public:
       if (!link.empty()) device_id_ = winrt::to_string(link);
       ComPtr<IMFCaptureEngineClassFactory> factory;
       Require(CoCreateInstance(CLSID_MFCaptureEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
-      Require(factory->CreateInstance(CLSID_MFCaptureEngine, IID_PPV_ARGS(&engine_)));
-      events_ = Make<CaptureEvents>();
-      events_->changed = changed_;
-      events_->ObserveDeviceRemoval(std::move(link));
-      Require(device->ActivateObject(IID_PPV_ARGS(&device_)));
-      ComPtr<IMFAttributes> attributes;
-      Require(MFCreateAttributes(&attributes, 1));
-      Require(attributes->SetUINT32(MF_CAPTURE_ENGINE_USE_VIDEO_DEVICE_ONLY, TRUE));
-      Require(engine_->Initialize(events_.Get(), attributes.Get(), nullptr, device_.Get()));
-      Require(events_->Wait(MF_CAPTURE_ENGINE_INITIALIZED));
-      Require(engine_->GetSource(&source_));
-      ConfigurePreview(preferred, std::move(pipeline));
-      Require(engine_->StartPreview());
-      preview_started_ = true;
-      Require(events_->Wait(MF_CAPTURE_ENGINE_PREVIEW_STARTED));
+      analysis_pipeline_ = pipeline && pipeline->Analysis() ? pipeline : nullptr;
+      const auto baseline = PreviewPlan::Rgb32;
+      std::vector<PreviewPlan> plans;
+      if (analysis_pipeline_) {
+        const auto preferred_plan = SelectPreviewPlan(*pipeline, true);
+        const auto system_memory = SelectPreviewPlan(*pipeline, false);
+        if (preferred_plan != baseline) plans.push_back(preferred_plan);
+        if (system_memory != preferred_plan && system_memory != baseline) plans.push_back(system_memory);
+      }
+      plans.push_back(baseline);
+      for (const auto plan : plans) {
+        try {
+          StartPreview(*factory.Get(), *device.Get(), link, preferred, pipeline, plan);
+          break;
+        } catch (HRESULT) {
+          if (plan == baseline) throw;
+          // Retire this binding and drain its sample loans before trying the next preview plan.
+          analysis_pipeline_->Analysis()->SetState(AnalysisState::Reconfiguring);
+          analysis_pipeline_->Analysis()->DrainScopedFrames(analysis_pipeline_->AnalysisRun());
+          ReleasePreview();
+          device->ShutdownObject();
+          analysis_pipeline_->Analysis()->SetState(AnalysisState::Negotiating);
+        }
+      }
       running_ = true;
       frames_->StartPublishing();
     } catch (HRESULT result) {
-      auto error = Error(result, CameraErrorCode::ConfigurationFailed);
-      if (events_)
-        events_->Fail(result, std::move(error));
-      else
-        changed_({.state = SessionState::Failed, .error = std::move(error)}, full_texture_crop);
+      changed_({.state = SessionState::Failed, .error = Error(result, CameraErrorCode::ConfigurationFailed)},
+               full_texture_crop);
     } catch (const std::exception& error) {
       changed_({.state = SessionState::Failed, .error = CameraError{CameraErrorCode::ConfigurationFailed, error.what()}},
                full_texture_crop);
@@ -595,24 +931,13 @@ public:
     lighting_changed_ = {};
     running_ = false;
     changed_ = {};
-    if (events_) {
-      events_->Silence();
-      events_->StopObservingDeviceRemoval();
+    if (analysis_pipeline_) {
+      // Finish scoped reads while the Media Foundation source is still active.
+      analysis_pipeline_->Analysis()->SetState(AnalysisState::Stopping);
+      analysis_pipeline_->Analysis()->DrainScopedFrames(analysis_pipeline_->AnalysisRun());
+      analysis_pipeline_.reset();
     }
-    if (engine_ && preview_started_ && SUCCEEDED(engine_->StopPreview()))
-      events_->Wait(MF_CAPTURE_ENGINE_PREVIEW_STOPPED);
-    // Shutdown also covers failed initialization and a device that no longer sends stop events.
-    if (device_)
-      device_->Shutdown();
-    if (frames_)
-      frames_->Finish();
-    preview_.Reset();
-    source_.Reset();
-    engine_.Reset();
-    device_.Reset();
-    frames_.Reset();
-    events_.Reset();
-    preview_started_ = false;
+    ReleasePreview();
     facing_.reset();
     device_id_.reset();
     if (started_) {
@@ -798,6 +1123,63 @@ public:
   }
 
 private:
+  void StartPreview(IMFCaptureEngineClassFactory& factory, IMFActivate& device, const std::wstring& link,
+                    const CapturePreferences& preferred, const std::shared_ptr<FramePipeline>& pipeline,
+                    PreviewPlan plan) {
+    Require(factory.CreateInstance(CLSID_MFCaptureEngine, IID_PPV_ARGS(&engine_)));
+    events_ = Make<CaptureEvents>();
+    events_->Silence();
+    events_->changed = changed_;
+    events_->ObserveDeviceRemoval(link);
+    Require(device.ActivateObject(IID_PPV_ARGS(&device_)));
+    ComPtr<IMFAttributes> attributes;
+    Require(MFCreateAttributes(&attributes, 2));
+    Require(attributes->SetUINT32(MF_CAPTURE_ENGINE_USE_VIDEO_DEVICE_ONLY, TRUE));
+    if (plan == PreviewPlan::DxgiRgb32 || plan == PreviewPlan::DxgiNv12) {
+      UINT reset_token = 0;
+      ComPtr<IMFDXGIDeviceManager> manager;
+      ComPtr<ID3D11DeviceContext> context;
+      ComPtr<ID3D11Multithread> serialization;
+      Require(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+          D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+          nullptr, 0, D3D11_SDK_VERSION, &capture_device_, nullptr, &context));
+      Require(context.As(&serialization));
+      serialization->SetMultithreadProtected(TRUE);
+      Require(MFCreateDXGIDeviceManager(&reset_token, &manager));
+      Require(manager->ResetDevice(capture_device_.Get(), reset_token));
+      Require(attributes->SetUnknown(MF_CAPTURE_ENGINE_D3D_MANAGER, manager.Get()));
+    }
+    Require(engine_->Initialize(events_.Get(), attributes.Get(), nullptr, device_.Get()));
+    Require(events_->Wait(MF_CAPTURE_ENGINE_INITIALIZED));
+    Require(engine_->GetSource(&source_));
+    ConfigurePreview(preferred, pipeline, plan == PreviewPlan::Nv12 || plan == PreviewPlan::DxgiNv12);
+    Require(engine_->StartPreview());
+    preview_started_ = true;
+    Require(events_->Wait(MF_CAPTURE_ENGINE_PREVIEW_STARTED));
+    if (plan != PreviewPlan::Rgb32) Require(events_->WaitForVideoSample());
+    Require(events_->EnableReporting());
+  }
+
+  void ReleasePreview() {
+    if (events_) {
+      events_->Silence();
+      events_->StopObservingDeviceRemoval();
+    }
+    if (engine_ && preview_started_ && SUCCEEDED(engine_->StopPreview()))
+      events_->Wait(MF_CAPTURE_ENGINE_PREVIEW_STOPPED);
+    // Shutdown also covers failed initialization and a device that no longer sends stop events.
+    if (device_) device_->Shutdown();
+    if (frames_) frames_->Finish();
+    preview_.Reset();
+    source_.Reset();
+    engine_.Reset();
+    device_.Reset();
+    capture_device_.Reset();
+    frames_.Reset();
+    events_.Reset();
+    preview_started_ = false;
+  }
+
   std::optional<Torch> ReadTorch() {
     const auto control = OpenCameraControl(KSPROPERTY_CAMERACONTROL_EXTENDED_TORCHMODE);
     if (!control || !(control->GetCapabilities() & KSCAMERA_EXTENDEDPROP_VIDEOTORCH_ON)) return {};
@@ -858,8 +1240,7 @@ private:
     }
   }
 
-  void SelectCaptureFormat(DWORD stream, const CapturePreferences& preferred) {
-    if (!preferred.pixel_width && !preferred.fps) return;
+  void SelectCaptureFormat(DWORD stream, const CapturePreferences& preferred, bool wants_nv12) {
     struct Candidate {
       ComPtr<IMFMediaType> type;
       std::tuple<double, double, double> rank;
@@ -868,6 +1249,10 @@ private:
     for (DWORD index = 0;; ++index) {
       ComPtr<IMFMediaType> type;
       if (FAILED(source_->GetAvailableDeviceMediaType(stream, index, &type))) break;
+      if (wants_nv12) {
+        GUID subtype{};
+        if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_NV12) continue;
+      }
       UINT32 width = 0, height = 0;
       if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height)) || !width || !height) continue;
       CaptureFormat format{width, height, FixedFrameRate(*type.Get())};
@@ -894,21 +1279,26 @@ private:
     }
   }
 
-  void ConfigurePreview(const CapturePreferences& preferred, std::shared_ptr<FramePipeline> pipeline) {
+  void ConfigurePreview(const CapturePreferences& preferred, std::shared_ptr<FramePipeline> pipeline, bool wants_nv12) {
     constexpr DWORD stream = MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_PREVIEW;
-    if (preferred.pixel_width || preferred.fps) {
+    if (preferred.pixel_width || preferred.fps || wants_nv12) {
       DWORD stream_index = 0;
       if (SUCCEEDED(source_->GetStreamIndexFromFriendlyName(stream, &stream_index))) {
-        SelectCaptureFormat(stream_index, preferred);
+        SelectCaptureFormat(stream_index, preferred, wants_nv12);
       }
     }
     ComPtr<IMFMediaType> source_type;
     Require(source_->GetCurrentDeviceMediaType(stream, &source_type));
+    if (wants_nv12) {
+      GUID subtype{};
+      Require(source_type->GetGUID(MF_MT_SUBTYPE, &subtype));
+      if (subtype != MFVideoFormat_NV12) throw MF_E_INVALIDMEDIATYPE;
+    }
     const auto rotation = Rotation(source_type.Get());
     ComPtr<IMFMediaType> type;
     Require(MFCreateMediaType(&type));
     Require(source_type->CopyAllItems(type.Get()));
-    Require(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32));
+    Require(type->SetGUID(MF_MT_SUBTYPE, wants_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32));
     type->DeleteItem(MF_MT_DEFAULT_STRIDE);
     type->DeleteItem(MF_MT_SAMPLE_SIZE);
     ComPtr<IMFCaptureSink> sink;
@@ -918,6 +1308,9 @@ private:
     Require(preview_->AddStream(stream, type.Get(), nullptr, &output));
     ComPtr<IMFMediaType> negotiated;
     Require(preview_->GetOutputMediaType(output, &negotiated));
+    GUID subtype{};
+    Require(negotiated->GetGUID(MF_MT_SUBTYPE, &subtype));
+    const bool nv12 = subtype == MFVideoFormat_NV12;
     UINT32 width = 0, height = 0;
     Require(MFGetAttributeSize(negotiated.Get(), MF_MT_FRAME_SIZE, &width, &height));
     UINT32 stride_value = 0;
@@ -925,14 +1318,16 @@ private:
     if (SUCCEEDED(negotiated->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_value)))
       stride = static_cast<LONG>(stride_value);
     else
-      Require(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, width, &stride));
+      Require(MFGetStrideForBitmapInfoHeader(subtype.Data1, width, &stride));
     frames_ = Make<PreviewFrames>();
     frames_->events = events_;
     frames_->Configure({width, height, FixedFrameRate(*negotiated.Get())}, stride, rotation, facing_, device_id_,
-                       std::move(pipeline));
+                       std::move(pipeline), capture_device_.Get(), nv12, *negotiated.Get());
     Require(preview_->SetSampleCallback(output, frames_.Get()));
   }
 
+  std::shared_ptr<FramePipeline> analysis_pipeline_;
+  ComPtr<ID3D11Device> capture_device_;
   std::mutex queue_mutex_;
   std::deque<std::function<void()>> queue_;
   bool scheduled_ = false;

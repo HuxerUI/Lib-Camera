@@ -9,6 +9,44 @@ using namespace huxerui::camera::test;
 
 namespace {
 
+void TestAnalysisChangeDuringRecording(const File& file) {
+  using namespace std::chrono_literals;
+  PhotoTestFixture fixture;
+  const auto owner = fixture.context.owner;
+  owner->frames = std::make_shared<camera::detail::FramePipeline>(CameraOptions{});
+  std::optional<CameraResult<void>> result;
+  auto task = fixture.context.callers->Launch([owner, file, &result]() -> Task<void> {
+    result = co_await camera::detail::RecordVideo(owner, file);
+  });
+  fixture.Drain();
+  Check(owner->status->recording_video && !owner->analysis, "Recording must start without an analysis subscription.");
+
+  auto options = owner->desired;
+  options.analysis = AnalysisOptions{};
+  owner->Update(options, false);
+  fixture.Drain();
+  Check(owner->status->state == SessionState::Running && owner->status->recording_video && !result &&
+            !fixture.context.backend->stopped && owner->status->analysis.reconfiguration_pending,
+        "Enabling analysis for the first time must defer reopening while recording.");
+
+  camera::detail::FrameProducer producer;
+  const auto input = SolidTexture(255, 0);
+  auto timestamp = 0ms;
+  fixture.platform.Await(fixture.runtime, [&] {
+    if (result || owner->RecordedDuration() > 0ms) return true;
+    timestamp += 33ms;
+    TakeRecordingResult(owner->frames->Process(producer, {.texture = input}, timestamp, 64, 64));
+    return false;
+  });
+  Check(!result, "Recording must keep accepting frames while analysis reconfiguration is pending.");
+
+  owner->StopRecording();
+  fixture.platform.Await(fixture.runtime, [&] { return result && fixture.context.backend->stopped; });
+  TakeRecordingResult(std::move(*result));
+  Check(owner->status->state == SessionState::Stopping && !owner->status->analysis.reconfiguration_pending,
+        "Analysis must request a reopen after recording finalizes.");
+}
+
 void TestRecordingPause(PhotoTestFixture& fixture, const File& file) {
   using namespace std::chrono_literals;
   using namespace huxerui::media;
@@ -174,6 +212,7 @@ void TestRecording() {
     ~Directory() { std::error_code error; std::filesystem::remove_all(path, error); }
   } directory;
   Check(std::filesystem::create_directory(directory.path), "Cannot create the recording test directory.");
+  TestAnalysisChangeDuringRecording(File((directory.path / "analysis-reconfiguration.mp4").u8string()));
   int factory_calls = 0;
   PhotoTestFixture fixture;
   TestRecordingPause(fixture, File((directory.path / "paused.mp4").u8string()));

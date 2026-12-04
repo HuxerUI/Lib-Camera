@@ -1,6 +1,10 @@
 #include "camera_internal.h"
+#include "analysis_gl.h"
 
 #include <map>
+
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 
 #include <huxerui/android/external_texture.h>
 #include <huxerui/android/platform_registry.h>
@@ -21,6 +25,21 @@ std::shared_ptr<FramePipeline> FindPipeline(std::int64_t id) {
   if (!frames) throw std::runtime_error("The camera frame pipeline is closed.");
   return frames;
 }
+
+constexpr std::uint64_t preview_stream = 1;
+constexpr std::uint64_t image_stream = 2;
+
+const AnalysisCandidate direct_luma{AnalysisInput::DirectLuma,
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Scoped, {}}};
+const AnalysisCandidate copied_luma{AnalysisInput::CopiedLuma,
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::Luma8, {}, AnalysisRetention::Retainable, {.cpu_copy = true}}};
+const AnalysisCandidate direct_yuv{{},
+    {AnalysisAccess::Cpu, AnalysisPixelFormat::Yuv420Flexible, {}, AnalysisRetention::Scoped, {}}};
+const AnalysisCandidate direct_gl{AnalysisInput::DirectGpu,
+    {AnalysisAccess::Gpu, AnalysisPixelFormat::Opaque, AnalysisGpuInterop::OpenGles, AnalysisRetention::Scoped, {}}};
+const AnalysisCandidate snapshot_gl{AnalysisInput::GpuSnapshot,
+    {AnalysisAccess::Gpu, AnalysisPixelFormat::RGBA8, AnalysisGpuInterop::OpenGles, AnalysisRetention::Retainable,
+     {.gpu_copy = true, .conversion = true}}};
 
 CameraErrorCode DecodeError(std::string_view code) {
   if (code == "permission-denied") return CameraErrorCode::PermissionDenied;
@@ -107,6 +126,9 @@ public:
           const auto& output = fields.at("preview");
           if (!output.IsNull()) {
             const auto& preview = output.AsObject();
+            const auto geometry = preview.find("geometryRevision");
+            if (geometry != preview.end() && !geometry->second.IsNull())
+              status.preview_geometry_revision = static_cast<std::uint64_t>(geometry->second.AsInteger());
             const auto rotation = preview.at("rotation").AsInteger();
             if (rotation < 0 || rotation > 3) {
               throw std::invalid_argument("Invalid camera preview rotation.");
@@ -166,7 +188,11 @@ public:
       pipelines.emplace(pipeline_, frame_pipeline_);
     }
     auto weak = weak_from_this();
-    PlatformPayload::Object arguments{{"run", run}, {"frames", pipeline_},
+    auto* analysis = frame_pipeline_ ? frame_pipeline_->Analysis() : nullptr;
+    const auto wants_luma = analysis && (analysis->AcceptsCandidate(frame_pipeline_->AnalysisRun(), direct_luma) ||
+        analysis->AcceptsCandidate(frame_pipeline_->AnalysisRun(), copied_luma) ||
+        analysis->AcceptsCandidate(frame_pipeline_->AnalysisRun(), direct_yuv));
+    PlatformPayload::Object arguments{{"run", run}, {"frames", pipeline_}, {"analysisYuv", wants_luma},
         {"deviceId", device_id ? PlatformPayload(*device_id) : PlatformPayload{}},
         {"captureWidth", static_cast<std::int64_t>(preferred.pixel_width)},
         {"captureHeight", static_cast<std::int64_t>(preferred.pixel_height)},
@@ -404,12 +430,117 @@ Java_org_huxerui_lib_camera_CameraSurface_createOutput(JNIEnv* env, jclass, jlon
   }
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_org_huxerui_lib_camera_CameraModule_offerAnalysisImage(
+    JNIEnv* env, jclass, jlong pipeline, jint width, jint height, jint rotation, jlong time,
+    jint left, jint top, jint right, jint bottom, jobjectArray buffers, jintArray row_strides, jintArray pixel_strides) {
+  using namespace camera::detail;
+  try {
+    const auto frames = FindPipeline(pipeline);
+    if (!frames || !frames->Analysis() || width <= 0 || height <= 0 || rotation < 0 || rotation > 270 ||
+        rotation % 90 || left < 0 || top < 0 || right <= left || bottom <= top || right > width || bottom > height)
+      return;
+    const auto w = static_cast<std::uint32_t>(width);
+    const auto h = static_cast<std::uint32_t>(height);
+    jint rows[3]{}, pixels[3]{};
+    env->GetIntArrayRegion(row_strides, 0, 3, rows);
+    env->GetIntArrayRegion(pixel_strides, 0, 3, pixels);
+    if (env->ExceptionCheck()) return;
+    std::array<AnalysisPlaneView, 3> planes;
+    for (unsigned i = 0; i < planes.size(); ++i) {
+      huxerui::android::LocalRef<jobject> buffer(env, env->GetObjectArrayElement(buffers, i));
+      const auto* address = static_cast<const std::byte*>(env->GetDirectBufferAddress(buffer.Get()));
+      const auto capacity = env->GetDirectBufferCapacity(buffer.Get());
+      const auto columns = i ? (w + 1) / 2 : w;
+      const auto lines = i ? (h + 1) / 2 : h;
+      if (!address || capacity <= 0 || rows[i] <= 0 || pixels[i] <= 0) return;
+      const auto required = static_cast<std::size_t>(lines - 1) * rows[i] +
+          static_cast<std::size_t>(columns - 1) * pixels[i] + 1;
+      if (required > static_cast<std::size_t>(capacity)) return;
+      planes[i] = {{address, static_cast<std::size_t>(capacity)}, 0, rows[i],
+                   static_cast<std::size_t>(pixels[i]), columns, lines, 8, 0};
+    }
+    frames->ConfigureAnalysisSource({image_stream, {w, h, {}}, AnalysisDispatch::Worker,
+                                    {direct_luma, copied_luma, direct_yuv}});
+    frames->Analysis()->Offer(frames->AnalysisRun(), image_stream, std::chrono::nanoseconds(time),
+        [&](auto& frame, auto candidates) {
+          const auto& candidate = candidates.front();
+          auto image = AnalysisImage(candidate.representation.format, w, h, static_cast<PreviewRotation>(rotation / 90));
+          image.visible = {static_cast<std::uint32_t>(left), static_cast<std::uint32_t>(top),
+                           static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(bottom - top)};
+          if (candidate.input == AnalysisInput::CopiedLuma) {
+            auto copy = std::make_shared<std::vector<std::byte>>(static_cast<std::size_t>(w) * h);
+            for (std::uint32_t y = 0; y < h; ++y) {
+              const auto* row = planes[0].bytes.data() + y * planes[0].row_stride;
+              for (std::uint32_t x = 0; x < w; ++x) (*copy)[y * static_cast<std::size_t>(w) + x] = row[x * planes[0].pixel_stride];
+            }
+            SetAnalysisBytes(frame, image, std::move(copy), 1);
+          } else {
+            const auto count = image.format == AnalysisPixelFormat::Yuv420Flexible ? 3u : 1u;
+            frame.map_cpu = [image, planes, count](const AnalysisCpuVisitor& visit) {
+              visit(image, std::span(planes).first(count));
+              return AnalysisResult<void>::Success();
+            };
+          }
+        });
+  } catch (...) {
+    // The CameraX analyzer closes the image even when analysis fails.
+  }
+}
+
+namespace {
+
+void OfferAndroidPreview(CameraOutput& output, JNIEnv* env, jint oes, jint source_width, jint source_height,
+                         jfloatArray transform, jlong timestamp) {
+  using namespace camera::detail;
+  if (!output.frames || !output.frames->Analysis()) return;
+  try {
+    const auto width = static_cast<std::uint32_t>(output.width);
+    const auto height = static_cast<std::uint32_t>(output.height);
+    std::vector<AnalysisCandidate> available;
+    if (HasAnalysisGlFence()) available = {direct_gl, snapshot_gl};
+    output.frames->ConfigureAnalysisSource({preview_stream, {width, height, {}}, AnalysisDispatch::ProducerGpu,
+                                            std::move(available)});
+    output.frames->Analysis()->Offer(output.frames->AnalysisRun(), preview_stream, std::chrono::nanoseconds(timestamp),
+        [&](auto& frame, auto candidates) {
+          const auto& candidate = candidates.front();
+          auto resource = std::make_shared<AndroidAnalysisImage>();
+          auto image = AnalysisImage(candidate.representation.format, width, height, output.rotation, output.mirrored);
+          if (candidate.input == AnalysisInput::DirectGpu) {
+            resource->image = {.texture_name = static_cast<std::uint32_t>(oes),
+                               .texture_target = GL_TEXTURE_EXTERNAL_OES, .origin_top_left = false};
+            env->GetFloatArrayRegion(transform, 0, 16, resource->image.uv_transform.data());
+            for (std::size_t row = 0; row < 4; ++row) {
+              resource->image.uv_transform[12 + row] += resource->image.uv_transform[4 + row];
+              resource->image.uv_transform[4 + row] = -resource->image.uv_transform[4 + row];
+            }
+            resource->capture_context = eglGetCurrentContext();
+            image = AnalysisImage(AnalysisPixelFormat::Opaque, source_width, source_height, output.rotation, output.mirrored);
+          } else {
+            image.preview_mapping = output.frames->PreviewMapping(
+                {.texture = output.texture, .rotation = output.rotation, .mirrored = output.mirrored}, width, height);
+            resource->snapshot = output.texture->AcquireFrame();
+            if (!resource->snapshot) return;
+            resource->image = {.texture_name = 0, .texture_target = GL_TEXTURE_2D,
+                .uv_transform = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1}, .origin_top_left = false};
+          }
+          frame.gpu = AnalysisGpuData{image, AnalysisGpuInterop::OpenGles, std::move(resource)};
+        });
+  } catch (...) {
+    // Analysis resource failures leave the preview frame available.
+  }
+}
+
+} // namespace
+
 extern "C" JNIEXPORT jobject JNICALL
-Java_org_huxerui_lib_camera_CameraSurface_processFrame(JNIEnv* env, jclass, jlong handle, jint texture, jlong time) {
+Java_org_huxerui_lib_camera_CameraSurface_processFrame(JNIEnv* env, jclass, jlong handle, jint texture, jlong time,
+                                                       jint oes, jint width, jint height, jfloatArray transform) {
   try {
     auto& output = *reinterpret_cast<CameraOutput*>(handle);
     output.texture->PublishCurrent({.texture_name = static_cast<std::uint32_t>(texture),
         .pixel_width = output.width, .pixel_height = output.height, .alpha = android::GlTexture::Alpha::Opaque});
+    OfferAndroidPreview(output, env, oes, width, height, transform, time);
     ProcessedFrame frame{.output = {.texture = output.texture, .rotation = output.rotation, .mirrored = output.mirrored}};
     if (output.frames) {
       const auto capture_time = std::chrono::nanoseconds(time);
@@ -421,11 +552,13 @@ Java_org_huxerui_lib_camera_CameraSurface_processFrame(JNIEnv* env, jclass, jlon
     }
     if (!frame.output.texture || frame == output.published) return nullptr;
     output.published = std::move(frame);
-    const auto& [preview, source_crop] = *output.published;
+    const auto& [preview, source_crop, geometry_revision] = *output.published;
     return android::PlatformPayloadToJava(env, PlatformPayload(PlatformPayload::Object{
         {"texture", preview.texture}, {"x", double(preview.crop.x)}, {"y", double(preview.crop.y)},
         {"width", double(preview.crop.width)}, {"height", double(preview.crop.height)},
         {"rotation", static_cast<std::int64_t>(preview.rotation)}, {"mirrored", preview.mirrored},
+        {"geometryRevision", geometry_revision
+            ? PlatformPayload(static_cast<std::int64_t>(*geometry_revision)) : PlatformPayload{}},
         {"sourceCrop", PlatformPayload::Object{
             {"x", double(source_crop.x)}, {"y", double(source_crop.y)},
             {"width", double(source_crop.width)}, {"height", double(source_crop.height)}}}})).Release();
@@ -439,6 +572,9 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_huxerui_lib_camera_CameraSurface_finishOutput(JNIEnv*, jclass, jlong handle) {
   const std::unique_ptr<CameraOutput> output(reinterpret_cast<CameraOutput*>(handle));
   if (output) {
+    if (output->frames && output->frames->Analysis() &&
+        output->frames->Analysis()->AcceptsCandidate(output->frames->AnalysisRun(), camera::detail::direct_gl) &&
+        eglGetCurrentContext() != EGL_NO_CONTEXT) glFinish();
     output->producer.processor = {};
     output->producer.resizer.Reset();
     output->texture->Finish();

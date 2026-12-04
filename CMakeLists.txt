@@ -21,10 +21,14 @@ endif ()
 
 set(LIBRARY_SOURCE_FILES
         src/camera.cpp
+        src/camera_analysis.cpp
         src/camera_frame_pipeline.cpp
         src/camera_preview.cpp
         src/camera_session.cpp
 )
+if (APPLE)
+    list(APPEND LIBRARY_SOURCE_FILES src/camera_analysis_apple.mm)
+endif ()
 if (ANDROID OR APPLE OR WIN32)
     list(APPEND LIBRARY_SOURCE_FILES src/camera_recording.cpp src/camera_recording_audio.cpp)
 else ()
@@ -94,9 +98,9 @@ add_library(HuxerUI::Camera ALIAS huxerui_camera)
 set(HUXERUI_CAMERA_MEDIA_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-Media"
         CACHE PATH "Lib-Media source checkout required by Camera")
 if (TARGET HuxerUI::Media)
-    huxerui_use_library(huxerui_camera TARGET HuxerUI::Media)
+    huxerui_use_library(huxerui_camera PUBLIC TARGET HuxerUI::Media)
 else ()
-    huxerui_use_library(huxerui_camera TARGET HuxerUI::Media PATH "${HUXERUI_CAMERA_MEDIA_PATH}")
+    huxerui_use_library(huxerui_camera PUBLIC TARGET HuxerUI::Media PATH "${HUXERUI_CAMERA_MEDIA_PATH}")
 endif ()
 
 set(HUXERUI_CAMERA_AUDIO_CAPTURE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-AudioCapture"
@@ -119,6 +123,11 @@ target_include_directories(huxerui_camera PUBLIC
 
 target_include_directories(huxerui_camera PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+if (NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    target_link_libraries(huxerui_camera PRIVATE Threads::Threads)
+endif ()
+
 if (WIN32)
     target_compile_definitions(huxerui_camera PRIVATE NOMINMAX UNICODE _UNICODE)
     target_link_libraries(huxerui_camera PRIVATE mfplat mf mfuuid d3d11 d2d1 windowscodecs runtimeobject ole32 oleaut32 cfgmgr32)
@@ -128,10 +137,25 @@ if (ANDROID)
     target_link_libraries(huxerui_camera PRIVATE EGL GLESv2)
 endif ()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_path(HUXERUI_CAMERA_EGL_INCLUDE EGL/egl.h)
+    find_path(HUXERUI_CAMERA_GLES_INCLUDE GLES2/gl2.h)
+    find_library(HUXERUI_CAMERA_EGL_LIBRARY EGL)
+    find_library(HUXERUI_CAMERA_GLES_LIBRARY GLESv2)
+    if (HUXERUI_CAMERA_EGL_INCLUDE AND HUXERUI_CAMERA_GLES_INCLUDE
+            AND HUXERUI_CAMERA_EGL_LIBRARY AND HUXERUI_CAMERA_GLES_LIBRARY)
+        target_compile_definitions(huxerui_camera PRIVATE HUXERUI_CAMERA_DMA_BUF_EGL)
+        target_include_directories(huxerui_camera PRIVATE
+                "${HUXERUI_CAMERA_EGL_INCLUDE}" "${HUXERUI_CAMERA_GLES_INCLUDE}")
+        target_link_libraries(huxerui_camera PRIVATE
+                "${HUXERUI_CAMERA_EGL_LIBRARY}" "${HUXERUI_CAMERA_GLES_LIBRARY}")
+    endif ()
+endif ()
+
 if (APPLE)
     target_compile_options(huxerui_camera PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
     target_link_libraries(huxerui_camera PRIVATE "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
-        "-framework CoreImage" "-framework ImageIO" "-framework Accelerate")
+        "-framework CoreImage" "-framework ImageIO" "-framework Accelerate" "-framework Metal")
 endif ()
 
 option(HUXERUI_CAMERA_BUILD_TESTS "Build Camera module tests" OFF)
@@ -149,11 +173,9 @@ if (HUXERUI_CAMERA_BUILD_TESTS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     camera_add_test(camera_tests)
     if (APPLE AND NOT IOS)
         camera_add_test(camera_recording_tests)
-        target_link_libraries(camera_recording_tests PRIVATE HuxerUI::Media)
         get_target_property(camera_audio_capture_source HuxerUI::AudioCapture SOURCE_DIR)
         if (EXISTS "${camera_audio_capture_source}/src/capture_run.h")
             camera_add_test(camera_audio_recording_tests)
-            target_link_libraries(camera_audio_recording_tests PRIVATE HuxerUI::Media)
             target_include_directories(camera_audio_recording_tests PRIVATE "${camera_audio_capture_source}/src")
         endif ()
     endif ()

@@ -662,6 +662,7 @@ Task<CameraResult<void>> RecordVideoTask(std::shared_ptr<CameraSessionData> owne
                     value.recording_video = false;
                     value.recording_paused = false;
                     owner->status = std::move(value);
+                    if (owner->desired.analysis != owner->opened.analysis) owner->Reconcile();
                   }
                 });
                 complete.Complete(std::move(result));

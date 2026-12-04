@@ -1,6 +1,7 @@
 #include "camera_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 
@@ -38,12 +39,13 @@ Rect CropForOutput(Rect crop, std::uint32_t source_width, std::uint32_t source_h
   return {crop.x + (crop.width - width) / 2, crop.y + (crop.height - height) / 2, width, height};
 }
 
-FramePipeline::FramePipeline(const CameraOptions& options)
-    : factory_(options.frame_processor_factory),
+FramePipeline::FramePipeline(const CameraOptions& options, std::shared_ptr<AnalysisHub> analysis,
+                             std::uint64_t analysis_run)
+    : factory_(options.frame_processor_factory), analysis_(std::move(analysis)), analysis_run_(analysis_run),
       output_width_(options.output_pixel_width), output_height_(options.output_pixel_height) {}
 
 std::pair<std::uint32_t, std::uint32_t> FramePipeline::ProducerSize(std::uint32_t width, std::uint32_t height) const noexcept {
-  if (!factory_ && output_width_ && output_height_ &&
+  if (!factory_ && !analysis_ && output_width_ && output_height_ &&
       static_cast<std::uint64_t>(width) * output_height_ == static_cast<std::uint64_t>(height) * output_width_) {
     return {output_width_, output_height_};
   }
@@ -79,8 +81,10 @@ CameraResult<ProcessedFrame> FramePipeline::Process(
       if (!crop) return CameraResult<ProcessedFrame>::Success({});
       if (!factory_) source_crop = *crop;
     }
+    const auto mapping = PreviewMapping(input, pixel_width, pixel_height);
     OfferRecordingFrame(input, capture_time, synchronized_time);
-    return CameraResult<ProcessedFrame>::Success({std::move(input), source_crop});
+    return CameraResult<ProcessedFrame>::Success({std::move(input), source_crop,
+        mapping ? std::optional{mapping->geometry_revision} : std::nullopt});
   } catch (const CameraError& error) {
     return CameraResult<ProcessedFrame>::Failure(error);
   } catch (const std::exception& error) {
@@ -88,6 +92,31 @@ CameraResult<ProcessedFrame> FramePipeline::Process(
   } catch (...) {
     return CameraResult<ProcessedFrame>::Failure({CameraErrorCode::CaptureFailed, "The camera frame processor failed."});
   }
+}
+
+std::optional<AnalysisPreviewMapping> FramePipeline::PreviewMapping(
+    const PreviewOutput& input, std::uint32_t width, std::uint32_t height) {
+  if (!analysis_ || factory_ || output_width_ || !width || !height || !input.texture ||
+      input.crop != full_texture_crop) return {};
+  static std::atomic<std::uint64_t> next_revision = 0;
+  std::lock_guard lock(analysis_mutex_);
+  const std::pair size{width, height};
+  if (analysis_preview_ != input || analysis_preview_size_ != size) {
+    analysis_preview_ = input;
+    analysis_preview_size_ = size;
+    analysis_preview_revision_ = ++next_revision;
+  }
+  return AnalysisPreviewMapping{analysis_preview_revision_,
+      Transform2D{.m11 = 1.0F / static_cast<float>(width), .m22 = 1.0F / static_cast<float>(height)}};
+}
+
+void FramePipeline::ConfigureAnalysisSource(AnalysisSource source) {
+  if (!analysis_) return;
+  std::lock_guard lock(analysis_mutex_);
+  const auto current = std::ranges::find(analysis_sources_, source.id, &AnalysisSource::id);
+  if (current == analysis_sources_.end()) analysis_sources_.push_back(std::move(source));
+  else if (*current != source) *current = std::move(source);
+  analysis_->Configure(analysis_run_, analysis_sources_);
 }
 
 void FramePipeline::SetRecording(std::shared_ptr<VideoRecording> recording) {

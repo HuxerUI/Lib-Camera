@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file
-/// @brief Camera sessions, live previews, frame processing, still photos, and video recording.
+/// @brief Camera sessions, live previews, frame processing, analysis, still photos, and video recording.
 ///
 /// Include <huxerui/camera.h> and link HuxerUI::Camera. Register Install before composing UseCamera.
 /// The owning composition controls capture. Use CameraPreview to present frames and CameraSession to
@@ -22,6 +22,7 @@
 #include <huxerui/resource.h>
 #include <huxerui/app.h>
 #include <huxerui/audiocapture.h>
+#include <huxerui/camera_analysis.h>
 #include <huxerui/task.h>
 #include <huxerui/view.h>
 
@@ -60,18 +61,6 @@ enum class MirrorMode {
   Off,
   /// Show a mirrored result, regardless of the camera's facing or source mirroring.
   On,
-};
-
-/// @brief Clockwise rotation required to orient a cropped source.
-enum class PreviewRotation {
-  /// No remaining rotation.
-  R0,
-  /// Rotate 90 degrees clockwise and exchange the cropped width and height.
-  R90,
-  /// Rotate 180 degrees clockwise.
-  R180,
-  /// Rotate 270 degrees clockwise and exchange the cropped width and height.
-  R270,
 };
 
 /// @brief Observed lifecycle of a camera session.
@@ -257,29 +246,6 @@ using FrameProcessor = std::function<CameraResult<PreviewOutput>(
 /// @see CameraOptions::frame_processor_factory, FrameProcessor
 using FrameProcessorFactory = std::function<FrameProcessor(std::uint32_t pixel_width, std::uint32_t pixel_height)>;
 
-/// @brief Configured capture frame rate bounds in frames per second.
-struct FrameRateRange {
-  /// Minimum configured rate in frames per second.
-  double min_fps = 0;
-  /// Maximum configured rate in frames per second.
-  double max_fps = 0;
-
-  bool operator==(const FrameRateRange&) const = default;
-};
-
-/// @brief Video frames delivered by the platform before Camera processes or sizes them.
-struct CaptureFormat {
-  /// Width in physical pixels, in the platform's delivered orientation.
-  std::uint32_t pixel_width = 0;
-  /// Height in physical pixels, in the platform's delivered orientation.
-  std::uint32_t pixel_height = 0;
-  /// Configured rate bounds, if known. The bounds can be equal for a fixed rate.
-  /// Delivered frames can arrive at a lower rate. Use capture timestamps for frame timing.
-  std::optional<FrameRateRange> frame_rate;
-
-  bool operator==(const CaptureFormat&) const = default;
-};
-
 /// @brief Declarative capture intent applied by UseCamera on recomposition.
 struct CameraOptions {
   /// Required camera facing. When both facing and device_id are omitted, select the platform default.
@@ -322,6 +288,12 @@ struct CameraOptions {
   /// Changing the ID reopens active capture and finalizes any current recording.
   /// An unavailable ID reports DeviceNotFound. Retry can reopen the device after it reconnects.
   std::optional<std::string> device_id;
+
+  /// Optional analysis outputs sharing this camera session. Empty disables analysis.
+  /// Changing the configuration can reopen capture. An analysis-only change that requires a reopen
+  /// is deferred during recording. Inspect AnalysisStatus for the active configuration and availability.
+  /// @see AnalysisOptions, AdvancedAnalysisOptions, CameraSession::SubscribeAnalysis()
+  std::optional<AnalysisConfig> analysis;
 
   bool operator==(const CameraOptions&) const = default;
 };
@@ -393,6 +365,12 @@ struct CameraStatus {
   /// ID of the opened capture device when available, including automatic and facing-based selection.
   std::optional<std::string> actual_device_id;
 
+  /// Observed state of the analysis branch, independent of individual frame deliveries.
+  AnalysisStatus analysis;
+  /// Current preview geometry identifier when a mapping is available.
+  /// Match it against AnalysisImageInfo::preview_mapping before applying analysis results to the preview.
+  std::optional<std::uint64_t> preview_geometry_revision;
+
   bool operator==(const CameraStatus&) const = default;
 };
 
@@ -426,6 +404,27 @@ public:
   ///     .With(Enabled(status.state == camera::SessionState::Failed));
   /// @endcode
   void Retry() const;
+
+  /// @brief Reads the committed analysis outputs and their transfer costs on the owning UI thread.
+  /// Observe Status() during composition to subscribe to analysis configuration changes.
+  /// @return A snapshot of the active common or advanced output configuration.
+  AnalysisOutputStatus AnalysisOutputs() const;
+
+  /// @brief Registers for the common analysis output on the owning UI thread.
+  ///
+  /// Registration can precede negotiation. Hold the returned subscription to receive frames when
+  /// a matching output becomes available. Inspect its status and the negotiated dispatch context.
+  /// @param on_frame Callback that receives a borrowed frame with the default delivery settings.
+  /// @return A subscription, InvalidArgument for an empty callback, or Interrupted if the session closed.
+  AnalysisResult<AnalysisSubscription> SubscribeAnalysis(AnalysisFrameCallback on_frame) const;
+
+  /// @brief Registers for an advanced analysis output on the owning UI thread.
+  ///
+  /// The subscription follows its output ID across profile and capture changes. Subscribing leaves
+  /// capture channels and the active analysis configuration under control of CameraOptions.
+  /// @param options Output ID, delivery settings, and callback.
+  /// @return A subscription, InvalidArgument for invalid options, or Interrupted if the session closed.
+  AnalysisResult<AnalysisSubscription> SubscribeAnalysis(AnalysisSubscriptionOptions options) const;
 
   /// @brief Adjusts the running camera's zoom for preview, still capture, and recording.
   ///
@@ -603,7 +602,7 @@ private:
   explicit CameraSession(std::shared_ptr<detail::CameraSessionData> data);
   std::shared_ptr<detail::CameraSessionData> data_;
 
-  friend CameraSession UseCamera(CameraOptions, const std::source_location&);
+  friend CameraSession UseCamera(CameraOptions options, const std::source_location& location);
 };
 
 /// @brief Installs the camera platform module in the application catalog.
@@ -642,7 +641,7 @@ Task<CameraResult<std::vector<CameraDevice>>> EnumerateDevicesAsync();
 /// Permission::Camera through ApplicationHandle::RequestPermissionAsync when appropriate.
 /// Missing authorization is reported through CameraStatus::error. Unmounting the owning composition closes
 /// the session. Mark reusable functions that call this hook with [[huxerui::composable]].
-/// @param options Capture intent and optional frame processing. Defaults to active capture from the default camera.
+/// @param options Capture intent, frame processing, and analysis configuration. Defaults to active capture from the default camera.
 /// @param location Call-site metadata used to retain composition state. Use the default value for ordinary calls.
 /// @return A shared handle for observing capture, displaying previews, taking photos, and recording video.
 /// @code{.cpp}
