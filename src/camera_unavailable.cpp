@@ -31,12 +31,11 @@ public:
   }
 };
 
-#endif
-
 Task<CameraResult<void>> UnavailableRecording() {
   co_return CameraResult<void>::Failure(
       {CameraErrorCode::Unavailable, "Camera recording is not implemented on this platform."});
 }
+#endif
 
 } // namespace
 
@@ -48,8 +47,6 @@ void InstallPlatformCamera(ApplicationContext& context) {
       }
   );
 }
-
-#endif
 
 std::optional<RecordingFrameTiming> FramePipeline::PrepareRecordingFrame(
     std::chrono::nanoseconds, std::optional<std::chrono::nanoseconds>) {
@@ -76,5 +73,6 @@ Task<CameraResult<void>> RecordVideo(std::shared_ptr<CameraSessionData>, OutputS
                                     std::optional<audio::AudioCaptureSession>) {
   return UnavailableRecording();
 }
+#endif
 
 } // namespace huxerui::camera::detail

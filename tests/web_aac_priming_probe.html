@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web AAC priming probe</title>
+<h1>Web AAC priming probe</h1>
+<p>Measures AAC-LC delay at 128 kbps with 10 fresh encoders per configuration. No microphone access is needed.</p>
+<button type="button">Run probe</button>
+<p role="status"></p>
+<pre></pre>
+<script type="module">
+const frameSamples = 1024;
+const inputSamples = 28 * frameSamples;
+const markerSamples = 1536;
+const markerOffsets = [4 * frameSamples + 73, 16 * frameSamples + 193];
+const trials = 10;
+const bitrate = 128000;
+
+function makeSignal(channels) {
+  const pcm = new Int16Array(inputSamples * channels);
+  const markers = [];
+  for (let channel = 0; channel < channels; ++channel) {
+    for (const offset of markerOffsets) {
+      const signal = new Float32Array(markerSamples);
+      let seed = (channel + 1) * 65537 + offset;
+      let filtered = 0;
+      for (let i = 0; i < signal.length; ++i) {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        const noise = (seed >>> 0) / 0x80000000 - 1;
+        filtered = (filtered + noise) * 0.5;
+        const value = Math.round(filtered * 28000);
+        pcm[(offset + i) * channels + channel] = value;
+        signal[i] = value / 32768;
+      }
+      markers.push({channel, offset, signal});
+    }
+  }
+  return {pcm, markers};
+}
+
+async function encode(config, pcm) {
+  const {sampleRate, numberOfChannels} = config;
+  const packets = [];
+  let decoderConfig;
+  let codecError;
+  const encoder = new AudioEncoder({
+    output(packet, metadata) {
+      if (metadata?.decoderConfig) decoderConfig = metadata.decoderConfig;
+      packets.push(packet);
+    },
+    error(error) { codecError = error; },
+  });
+  try {
+    encoder.configure(config);
+    for (let i = 0; i < inputSamples; i += frameSamples) {
+      const audio = new AudioData({
+        format: 's16', sampleRate, numberOfChannels, numberOfFrames: frameSamples,
+        timestamp: Math.round(i * 1_000_000 / sampleRate),
+        data: pcm.subarray(i * numberOfChannels, (i + frameSamples) * numberOfChannels),
+      });
+      try {
+        encoder.encode(audio);
+      } finally {
+        audio.close();
+      }
+    }
+    await encoder.flush();
+    if (codecError) throw codecError;
+  } finally {
+    if (encoder.state !== 'closed') encoder.close();
+  }
+  if (decoderConfig?.codec !== config.codec || !decoderConfig.description ||
+      decoderConfig.sampleRate !== sampleRate || decoderConfig.numberOfChannels !== numberOfChannels) {
+    throw new Error('Encoder did not provide a matching raw AAC decoder configuration');
+  }
+  return {packets, decoderConfig};
+}
+
+async function decode(config, packets, codedSamples) {
+  const planes = Array.from({length: config.numberOfChannels}, () => new Float32Array(codedSamples));
+  let decodedSamples = 0;
+  let codecError;
+  const decoder = new AudioDecoder({
+    output(audio) {
+      try {
+        const end = decodedSamples + audio.numberOfFrames;
+        if (audio.sampleRate !== config.sampleRate || audio.numberOfChannels !== planes.length ||
+            end > codedSamples) {
+          throw new Error('Decoder changed the stream format or sample count');
+        }
+        for (const [planeIndex, plane] of planes.entries()) {
+          audio.copyTo(plane.subarray(decodedSamples, end), {planeIndex, format: 'f32-planar'});
+        }
+        decodedSamples = end;
+      } catch (error) {
+        codecError ??= error;
+      } finally {
+        audio.close();
+      }
+    },
+    error(error) { codecError ??= error; },
+  });
+  try {
+    decoder.configure(config);
+    for (const packet of packets) decoder.decode(packet);
+    await decoder.flush();
+    if (codecError) throw codecError;
+  } finally {
+    if (decoder.state !== 'closed') decoder.close();
+  }
+  if (decodedSamples !== codedSamples) {
+    throw new Error(`Decoded ${decodedSamples} of ${codedSamples} coded samples. Decoder may have trimmed the PCM.`);
+  }
+  return planes;
+}
+
+function matchMarker({signal, offset}, plane, extraSamples) {
+  const referenceEnergy = signal.reduce((sum, value) => sum + value * value, 0);
+  const scores = new Float64Array(extraSamples + 1);
+  let bestLag = 0;
+  for (let lag = 0; lag <= extraSamples; ++lag) {
+    let energy = 0;
+    let dot = 0;
+    for (let i = 0; i < signal.length; ++i) {
+      const sample = plane[offset + lag + i];
+      energy += sample * sample;
+      dot += sample * signal[i];
+    }
+    scores[lag] = energy ? dot / Math.sqrt(referenceEnergy * energy) : 0;
+    if (scores[lag] > scores[bestLag]) bestLag = lag;
+  }
+  const score = scores[bestLag];
+  // A broad or competing peak makes the measured offset unreliable.
+  if (score < 0.8 || scores.some((value, lag) => Math.abs(lag - bestLag) > 2 && value > score - 0.08)) {
+    throw new Error(`Ambiguous correlation peak at ${bestLag} samples (score ${score.toFixed(3)})`);
+  }
+  return {lag: bestLag, score};
+}
+
+async function measure(config, {pcm, markers}) {
+  const {packets, decoderConfig} = await encode(config, pcm);
+  const codedSamples = packets.length * frameSamples;
+  const extraSamples = codedSamples - inputSamples;
+  if (extraSamples < 0) throw new Error(`Only ${codedSamples} coded samples for ${inputSamples} input samples`);
+  const planes = await decode(decoderConfig, packets, codedSamples);
+  const matches = markers.map(marker => matchMarker(marker, planes[marker.channel], extraSamples));
+  const priming = matches[0].lag;
+  if (matches.some(match => match.lag !== priming)) {
+    throw new Error(`Marker offsets disagree (${matches.map(match => match.lag).join(', ')} samples)`);
+  }
+  return {
+    priming,
+    padding: extraSamples - priming,
+    codedSamples,
+    firstPacketUs: packets[0].timestamp,
+    lowestCorrelation: Number(Math.min(...matches.map(match => match.score)).toFixed(4)),
+  };
+}
+
+async function run(status) {
+  if (!isSecureContext || !globalThis.AudioEncoder || !globalThis.AudioDecoder || !globalThis.AudioData) {
+    throw new Error('Open this page on localhost or HTTPS in a browser with WebCodecs audio support.');
+  }
+  const configs = [];
+  for (const sampleRate of [44100, 48000]) {
+    for (const numberOfChannels of [1, 2]) {
+      const config = {codec: 'mp4a.40.2', sampleRate, numberOfChannels, bitrate, aac: {format: 'aac'}};
+      const result = {sampleRate, channels: numberOfChannels, stable: false, runs: []};
+      configs.push(result);
+      try {
+        if (!(await AudioEncoder.isConfigSupported(config)).supported) {
+          throw new Error('AAC-LC encoder configuration is unsupported');
+        }
+      } catch (error) {
+        result.error = error.message;
+        continue;
+      }
+      const signal = makeSignal(numberOfChannels);
+      for (let i = 0; i < trials; ++i) {
+        status.textContent = `${sampleRate} Hz, ${numberOfChannels} ch · run ${i + 1} of ${trials}`;
+        try {
+          result.runs.push(await measure(config, signal));
+        } catch (error) {
+          result.runs.push({error: error.message});
+        }
+      }
+      const first = result.runs[0];
+      result.stable = first.priming !== undefined && result.runs.every(run => run.priming === first.priming);
+    }
+  }
+  return {browser: navigator.userAgent, bitrate, inputSamples, trials, configs};
+}
+
+const button = document.querySelector('button');
+const status = document.querySelector('[role="status"]');
+const output = document.querySelector('pre');
+button.addEventListener('click', async () => {
+  button.disabled = true;
+  output.textContent = '';
+  try {
+    const report = await run(status);
+    status.textContent = report.configs.every(config => config.stable)
+      ? 'Stable priming across all tested configurations.'
+      : 'At least one configuration could not be measured consistently.';
+    output.textContent = JSON.stringify(report, null, 2);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+</script>
+</html>

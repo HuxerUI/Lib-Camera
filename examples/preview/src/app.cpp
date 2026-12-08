@@ -774,12 +774,16 @@ View PhotoReview(ImageAsset photo, BottomSheetContext sheet, TaskScope tasks, St
       const File directory = application.Directories().temporary_directory.Child("camera-preview-exports");
       const File temporary = directory.Child(filename);
       try {
+#ifdef __EMSCRIPTEN__
+        const bool prepared = co_await directory.CreateDirectoriesAsync();
+#else
         const bool prepared = co_await RunWorker([directory] {
           static std::once_flag cleanup;
           // Sweep previous runs only once so another window cannot delete an active export.
           std::call_once(cleanup, [&] { CAMERA_DISCARD(directory.DeleteRecursively()); });
           return directory.CreateDirectories();
         });
+#endif
         const auto encoded = photo.EncodedBytes();
         if (prepared && co_await temporary.WriteBytesAsync(Bytes(encoded.begin(), encoded.end()))) {
           SaveFileOptions options{
@@ -862,7 +866,9 @@ View CameraWorkspace() {
   const VideoPhase phase = video_phase;
   const auto microphone = audio::UseAudioCapture({
       .active = phase == VideoPhase::Starting || phase == VideoPhase::Recording || phase == VideoPhase::Finishing,
+#ifndef __EMSCRIPTEN__
       .sample_rate = 48'000,
+#endif
       .channel_layout = media::AudioChannelLayout::Mono,
   });
   const auto status = session.Status();
@@ -1060,18 +1066,16 @@ View CameraWorkspace() {
     });
   };
 
-  auto toggle_recording = [session, tasks, application, active, video_phase, saving_video, video_message] {
-    const VideoPhase current_phase = video_phase;
-    if (current_phase != VideoPhase::Idle) {
-      if (current_phase == VideoPhase::Recording && session.Status().recording_video) {
-        video_phase = VideoPhase::Finishing;
-        session.StopRecording();
-      }
-      return;
-    }
-    if (saving_video) return;
-    video_phase = VideoPhase::Authorizing;
+  auto start_microphone = [
+#if !defined(__EMSCRIPTEN__) && (!defined(__linux__) || defined(__ANDROID__))
+      tasks, application, active,
+#endif
+      video_phase, video_message] {
     video_message = std::string{};
+#if defined(__EMSCRIPTEN__) || defined(__linux__) && !defined(__ANDROID__)
+    video_phase = VideoPhase::Starting;
+#else
+    video_phase = VideoPhase::Authorizing;
     tasks.Launch([application, active, video_phase, video_message]() -> Task<void> {
       try {
         auto permission = co_await application.CheckPermissionAsync(Permission::Microphone);
@@ -1088,6 +1092,19 @@ View CameraWorkspace() {
       }
       video_phase = VideoPhase::Idle;
     });
+#endif
+  };
+
+  auto toggle_recording = [session, video_phase, saving_video, start_microphone] {
+    const VideoPhase current_phase = video_phase;
+    if (current_phase != VideoPhase::Idle) {
+      if (current_phase == VideoPhase::Recording && session.Status().recording_video) {
+        video_phase = VideoPhase::Finishing;
+        session.StopRecording();
+      }
+      return;
+    }
+    if (!saving_video) start_microphone();
   };
 
   Lifecycle([session, microphone, tasks, application, active, status, microphone_status,

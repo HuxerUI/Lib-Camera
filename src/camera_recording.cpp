@@ -5,11 +5,14 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <numeric>
 #include <span>
-#include <thread>
 #include <utility>
+
+#ifndef __EMSCRIPTEN__
+#include <condition_variable>
+#include <thread>
+#endif
 
 #include <huxerui/media_container.h>
 
@@ -52,7 +55,7 @@ namespace {
 constexpr std::uint32_t recording_timescale = 1'000'000;
 
 struct RecordingFrame {
-  VideoFrame video;
+  RecordingVideoSource source;
   Rect crop;
   PreviewRotation rotation;
 };
@@ -221,6 +224,12 @@ public:
         std::int64_t{recording_timescale} * frame_rate_denominator_ / frame_rate_numerator_);
   }
 
+#ifdef __EMSCRIPTEN__
+  void Start(TaskScope scope) {
+    recording_tasks_ = std::move(scope);
+    recording_tasks_.Launch(RunWeb(shared_from_this()));
+  }
+#else
   ~VideoRecording() {
     if (!worker_.joinable()) return;
     // The worker retains the recording until finalization, even if its UI owner closes.
@@ -230,19 +239,10 @@ public:
 
   void Start() {
     worker_ = std::thread([self = shared_from_this()] {
-      auto result = self->Run();
-      {
-        std::lock_guard lock(self->mutex_);
-        self->stopping_ = true;
-        self->pending_.reset();
-        self->microphone_.reset();
-        self->pending_audio_.reset();
-      }
-      self->output_ = {};
-      self->finished_ = true;
-      self->complete_(self, std::move(result));
+      self->Complete(self->Run());
     });
   }
+#endif
 
   bool Finished() const noexcept { return finished_; }
 
@@ -283,7 +283,11 @@ public:
       try {
         const auto cutoff = timeline_->Stop(RecordingClockNow());
         audio_cutoff_ = cutoff;
+#ifdef __EMSCRIPTEN__
+        web_finish_timeout_ = recording_tasks_.Launch(CheckWebAudioCutoff(weak_from_this()));
+#else
         audio_finish_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+#endif
         auto result = microphone_->FinishInput(MediaTimestamp{cutoff.count(), capture_timescale});
         if (!result.Succeeded() && result.Error().code == audio::CaptureErrorCode::InvalidArgument) {
           // A paused recording may already have read past its cutoff. The timeline still clips those samples.
@@ -303,7 +307,7 @@ public:
       std::optional<std::chrono::nanoseconds> synchronized_time) {
     std::lock_guard lock(mutex_);
     if (stopping_ || paused_) return {};
-    if (timeline_) {
+    if (microphone_) {
       if (!synchronized_time) {
         failure_ = CameraError{CameraErrorCode::Unavailable, "The camera does not supply a microphone-compatible capture clock."};
         stopping_ = true;
@@ -352,14 +356,45 @@ public:
   }
 
 private:
+  void Complete(CameraResult<void> result) {
+#ifdef __EMSCRIPTEN__
+    web_audio_task_.Cancel();
+    web_finish_timeout_.Cancel();
+#endif
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+      pending_.reset();
+      microphone_.reset();
+      pending_audio_.reset();
+    }
+    output_ = {};
+    finished_ = true;
+    complete_(shared_from_this(), std::move(result));
+  }
+
   bool CanQueueFrame(const RecordingFrameTiming& timing) const {
     return !stopping_ && !paused_ && !pending_ &&
            timing.generation == generation_ && timing.previous_pts == last_video_pts_;
   }
 
   void Signal() {
+#ifdef __EMSCRIPTEN__
+    if (auto waiter = std::exchange(web_waiter_, {})) {
+      waiter->Complete();
+      return;
+    }
+    ready_ = true;
+#else
     ready_ = true;
     work_.notify_one();
+#endif
+  }
+
+  void NotifyAudioSpace() {
+#ifndef __EMSCRIPTEN__
+    audio_space_.notify_one();
+#endif
   }
 
   void Wake() {
@@ -375,6 +410,40 @@ private:
     Signal();
   }
 
+  void AcceptMicrophoneBlock(std::optional<audio::CapturedAudio> block) {
+    if (!block) {
+      if (!audio_cutoff_ || !audio_capture_end_ || *audio_capture_end_ + last_audio_sample_ < *audio_cutoff_) {
+        throw CameraError{CameraErrorCode::Interrupted, "The microphone ended before the recording cutoff."};
+      }
+      audio_eof_ = true;
+      Signal();
+      return;
+    }
+    if (block->clock != RecordingCaptureClock()) {
+      throw CameraError{CameraErrorCode::ConfigurationFailed, "Recording requires capture-timed PCM on the shared clock."};
+    }
+    const auto start = block->frame.pts.Rescale(capture_timescale);
+    const auto duration = block->frame.Duration().Rescale(capture_timescale);
+    if (!start || !duration || start->ticks < 0) {
+      throw CameraError{CameraErrorCode::CaptureFailed, "The microphone returned invalid capture timing."};
+    }
+#ifdef __EMSCRIPTEN__
+    if (!audio_capture_end_) {
+      using namespace std::chrono_literals;
+      const auto age = RecordingClockNow() - std::chrono::nanoseconds(start->ticks);
+      // Some browsers expose microphone timestamps in an absolute monotonic epoch instead of page time.
+      if (age < -100ms || age > 2s) {
+        throw CameraError{CameraErrorCode::Unavailable, "Browser microphone timestamps are outside the page capture clock."};
+      }
+    }
+#endif
+    audio_capture_end_ = std::chrono::nanoseconds(start->ticks + duration->ticks);
+    last_audio_sample_ = std::chrono::nanoseconds(capture_timescale / block->frame.format.sample_rate + 1);
+    pending_audio_ = std::move(block->frame);
+    Signal();
+  }
+
+#ifndef __EMSCRIPTEN__
   CameraResult<void> Run() {
     try {
       if (microphone_) {
@@ -397,26 +466,8 @@ private:
         auto block = Require(microphone_->Read(stop));
         std::unique_lock lock(mutex_);
         if (!audio_space_.wait(lock, stop, [&] { return !pending_audio_; })) return;
-        if (!block) {
-          if (!audio_cutoff_ || !audio_capture_end_ || *audio_capture_end_ + last_audio_sample_ < *audio_cutoff_) {
-            throw CameraError{CameraErrorCode::Interrupted, "The microphone ended before the recording cutoff."};
-          }
-          audio_eof_ = true;
-          Signal();
-          return;
-        }
-        if (block->clock != RecordingCaptureClock()) {
-          throw CameraError{CameraErrorCode::ConfigurationFailed, "Recording requires capture-timed PCM on the shared clock."};
-        }
-        const auto start = block->frame.pts.Rescale(capture_timescale);
-        const auto duration = block->frame.Duration().Rescale(capture_timescale);
-        if (!start || !duration) {
-          throw CameraError{CameraErrorCode::CaptureFailed, "The microphone returned invalid capture timing."};
-        }
-        audio_capture_end_ = std::chrono::nanoseconds(start->ticks + duration->ticks);
-        last_audio_sample_ = std::chrono::nanoseconds(capture_timescale / block->frame.format.sample_rate + 1);
-        pending_audio_ = std::move(block->frame);
-        Signal();
+        AcceptMicrophoneBlock(std::move(block));
+        if (audio_eof_) return;
       }
     } catch (const CameraError& error) {
       if (!stop.stop_requested()) FailMicrophone(error);
@@ -424,6 +475,7 @@ private:
       if (!stop.stop_requested()) FailMicrophone({CameraErrorCode::CaptureFailed, error.what()});
     }
   }
+#endif
 
   void FailMicrophone(CameraError error) {
     std::lock_guard lock(mutex_);
@@ -437,26 +489,232 @@ private:
     return {1, packet.data, packet.pts, packet.pts, MediaTimestamp{duration, recording_timescale}, packet.key_frame};
   }
 
-  void Encode() {
-    const std::size_t track_count = microphone_ ? 2 : 1;
+  struct Encoding {
+    explicit Encoding(VideoRecording& owner)
+        : owner(owner), muxer(owner.output_, owner.fragmented_, owner.microphone_ ? 2 : 1),
+          duration(owner.nominal_frame_duration_.count()),
+          wakeup([weak = owner.weak_from_this()] { if (auto recording = weak.lock()) recording->Wake(); }) {}
+
+    bool Advance() {
+      bool progress = false;
+      std::optional<RecordingFrame> queued;
+      bool stopping;
+      bool audio_eof;
+      std::optional<std::int64_t> video_end;
+      {
+        std::lock_guard lock(owner.mutex_);
+        if (owner.failure_) throw *owner.failure_;
+        if (!input) queued = std::exchange(owner.pending_, std::nullopt);
+        stopping = owner.stopping_;
+        audio_eof = owner.audio_eof_;
+        if (audio_input.empty() && owner.pending_audio_) {
+          owner.timeline_->RetainAudio(*owner.pending_audio_, audio_input);
+          owner.pending_audio_.reset();
+          owner.NotifyAudioSpace();
+          progress = true;
+        }
+        if (owner.audio_cutoff_) {
+          video_end = std::chrono::duration_cast<std::chrono::microseconds>(owner.timeline_->Duration()).count();
+        }
+      }
+      if (queued) {
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+        input.emplace(Require(ConvertRecordingFrame(queued->source)));
+#else
+        input.emplace(std::move(queued->source));
+#endif
+        if (!encoder) {
+          crop = queued->crop;
+          rotation = queued->rotation;
+        }
+      }
+      while (encoder && !muxer.video.packet && !muxer.video.drained) {
+        auto output = Require(encoder->TryRead());
+        if (!output) break;
+        progress = true;
+        if (auto* format = std::get_if<VideoEncodeFormat>(&*output)) {
+          if (encoded_format && *encoded_format != *format) {
+            throw CameraError{CameraErrorCode::ConfigurationFailed, "The video encoder changed its output format."};
+          }
+          if (!encoded_format) {
+            muxer.video.description = MediaTrack{.id = 1, .kind = TrackKind::Video, .timescale = recording_timescale,
+                .descriptions = {{.codec = format->codec, .framing = PacketFraming::LengthPrefixedNals,
+                    .initialization_data = format->initialization_data, .coded_width = format->width,
+                    .coded_height = format->height, .visible = VisibleRectangle(format->visible, crop)}},
+                .rotation = static_cast<VideoRotation>(rotation)};
+            encoded_format = std::move(*format);
+          }
+        } else if (auto* next = std::get_if<EncodedPacket>(&*output)) {
+          if (!encoded_format) throw std::logic_error("The video encoder returned a packet before its format.");
+          if (lookahead) {
+            // Skipped capture frames extend the previous sample's presentation.
+            duration = next->pts.ticks - lookahead->pts.ticks;
+            muxer.video.packet = VideoPacket(*lookahead, duration);
+          }
+          lookahead = std::move(*next);
+        } else {
+          if (lookahead) {
+            if (video_end) duration = std::max<std::int64_t>(1, *video_end - lookahead->pts.ticks);
+            muxer.video.packet = VideoPacket(*lookahead, duration);
+            lookahead.reset();
+          }
+          muxer.video.drained = true;
+        }
+      }
+      while (audio_encoder && !muxer.audio.packet && !muxer.audio.drained) {
+        auto output = Require(audio_encoder->TryRead());
+        if (!output) break;
+        progress = true;
+        if (auto* format = std::get_if<AudioEncodeFormat>(&*output)) {
+          muxer.audio.description = MediaTrack{.id = 2, .kind = TrackKind::Audio, .timescale = format->sample_rate,
+              .descriptions = {{.codec = CodecId::Aac, .framing = PacketFraming::CodecPacket,
+                  .initialization_data = std::move(format->initialization_data), .sample_rate = format->sample_rate,
+                  .channel_count = audio_format->ChannelCount()}}};
+        } else if (auto* packet = std::get_if<EncodedPacket>(&*output)) {
+          muxer.audio.packet = ContainerPacket{.track_id = 2, .data = std::move(packet->data),
+              .pts = packet->pts, .dts = packet->dts.value_or(packet->pts), .duration = packet->duration,
+              .sync_sample = packet->key_frame};
+        } else if (auto* summary = std::get_if<AudioEncodeSummary>(&*output)) {
+          muxer.audio.audio_summary = std::move(*summary);
+        } else {
+          muxer.audio.drained = true;
+        }
+      }
+      progress |= muxer.Write(owner.duration_ticks_, lookahead.has_value());
+      if (muxer.finished) return false;
+      if (input) {
+        auto& frame = *input;
+        if (!encoder) {
+          input_format = frame.format;
+          encoder.emplace(Require(VideoEncoder::Create({.input = input_format,
+              .frame_rate_numerator = owner.frame_rate_numerator_, .frame_rate_denominator = owner.frame_rate_denominator_,
+              .profile = H264Profile::Baseline,
+              .wakeup = wakeup, .input_storage = frame.Storage()})));
+        }
+        if (frame.format != input_format) {
+          owner.Stop();
+          input.reset();
+          return true;
+        }
+        if (Require(encoder->TrySubmit(frame)) == SubmitStatus::Accepted) {
+          input.reset();
+          progress = true;
+        }
+      } else if (stopping && !draining) {
+        if (!encoder) throw CameraError{CameraErrorCode::Interrupted, "Recording stopped before the first video frame."};
+        Require(encoder->Finish());
+        draining = true;
+        progress = true;
+      }
+      if (!audio_input.empty()) {
+        auto& frame = audio_input.front();
+        if (!audio_encoder) {
+          audio_format = frame.format;
+          audio_encoder.emplace(Require(AudioEncoder::Create({.input = *audio_format, .wakeup = wakeup})));
+          next_audio_sample = frame.pts.Rescale(frame.format.sample_rate)->ticks;
+        }
+        // The first sample keeps its shared-clock offset. AAC then advances on a contiguous sample grid.
+        frame.pts = {*next_audio_sample, audio_format->sample_rate};
+        if (Require(audio_encoder->TrySubmit(frame)) == SubmitStatus::Accepted) {
+          *next_audio_sample += frame.sample_count;
+          audio_input.pop_front();
+          progress = true;
+        }
+      } else if (audio_eof && !audio_draining) {
+        if (!audio_encoder) {
+          throw CameraError{CameraErrorCode::Interrupted, "Recording stopped before the first audio sample."};
+        }
+        Require(audio_encoder->Finish());
+        audio_draining = true;
+        progress = true;
+      }
+      return progress;
+    }
+
+    VideoRecording& owner;
     std::optional<AudioEncoder> audio_encoder;
     std::optional<AudioFormat> audio_format;
     std::deque<AudioFrame> audio_input;
     std::optional<std::int64_t> next_audio_sample;
     bool audio_draining = false;
-    RecordingMuxer muxer(output_, fragmented_, track_count);
+    RecordingMuxer muxer;
     std::optional<VideoEncoder> encoder;
     std::optional<VideoEncodeFormat> encoded_format;
-    std::optional<RecordingFrame> input;
+    std::optional<VideoFrame> input;
     std::optional<EncodedPacket> lookahead;
     VideoFormat input_format;
     Rect crop;
     PreviewRotation rotation = PreviewRotation::R0;
-    std::int64_t duration = nominal_frame_duration_.count();
+    std::int64_t duration;
     bool draining = false;
-    const auto wakeup = [weak = weak_from_this()] { if (auto self = weak.lock()) self->Wake(); };
+    std::function<void()> wakeup;
+  };
 
-    while (!muxer.finished) {
+#ifdef __EMSCRIPTEN__
+  static Task<void> RunWeb(std::shared_ptr<VideoRecording> recording) {
+    try {
+      Encoding state(*recording);
+      while (!state.muxer.finished) {
+        recording->StartWebAudioRead();
+        constexpr unsigned max_steps_per_turn = 8;
+        unsigned steps = 0;
+        while (steps < max_steps_per_turn && state.Advance()) ++steps;
+        if (state.muxer.finished) break;
+        recording->StartWebAudioRead();
+        if (steps == max_steps_per_turn) recording->Wake();
+        co_await recording->WaitForWebWork();
+      }
+    } catch (const CameraError& error) {
+      recording->Complete(CameraResult<void>::Failure(error));
+      co_return;
+    } catch (const std::exception& error) {
+      recording->Complete(CameraResult<void>::Failure({CameraErrorCode::CaptureFailed, error.what()}));
+      co_return;
+    }
+    recording->Complete(CameraResult<void>::Success());
+  }
+
+  Task<void> WaitForWebWork() {
+    return AwaitCallback<void>([weak = weak_from_this()](CallbackCompletion<void> completion) -> std::function<void()> {
+      if (auto self = weak.lock()) {
+        if (!std::exchange(self->ready_, false)) {
+          self->web_waiter_ = std::move(completion);
+          return [weak] { if (auto recording = weak.lock()) recording->web_waiter_.reset(); };
+        }
+      }
+      completion.Complete();
+      return {};
+    });
+  }
+
+  void StartWebAudioRead() {
+    if (!microphone_ || web_audio_reading_ || pending_audio_ || audio_eof_ || failure_) return;
+    web_audio_reading_ = true;
+    web_audio_task_ = recording_tasks_.Launch(ReadWebAudio(shared_from_this()));
+  }
+
+  static Task<void> ReadWebAudio(std::shared_ptr<VideoRecording> recording) {
+    try {
+      auto block = Require(co_await recording->microphone_->ReadAsync());
+      recording->web_audio_reading_ = false;
+      recording->AcceptMicrophoneBlock(std::move(block));
+    } catch (const CameraError& error) {
+      recording->FailMicrophone(error);
+    } catch (const std::exception& error) {
+      recording->FailMicrophone({CameraErrorCode::CaptureFailed, error.what()});
+    }
+  }
+
+  static Task<void> CheckWebAudioCutoff(std::weak_ptr<VideoRecording> weak) {
+    co_await Delay(std::chrono::seconds(5));
+    if (auto recording = weak.lock(); recording && !recording->audio_eof_) {
+      recording->FailMicrophone({CameraErrorCode::Interrupted, "The microphone did not reach the recording cutoff."});
+    }
+  }
+#else
+  void Encode() {
+    Encoding state(*this);
+    while (!state.muxer.finished) {
       {
         std::unique_lock lock(mutex_);
         while (!ready_) {
@@ -470,150 +728,30 @@ private:
         }
         ready_ = false;
       }
-      bool progress;
-      do {
-        progress = false;
-        bool stopping;
-        bool audio_eof;
-        std::optional<std::int64_t> video_end;
-        {
-          std::lock_guard lock(mutex_);
-          if (failure_) throw *failure_;
-          if (!input) input = std::exchange(pending_, std::nullopt);
-          stopping = stopping_;
-          audio_eof = audio_eof_;
-          if (audio_input.empty() && pending_audio_) {
-            timeline_->RetainAudio(*pending_audio_, audio_input);
-            pending_audio_.reset();
-            audio_space_.notify_one();
-            progress = true;
-          }
-          if (audio_cutoff_) {
-            video_end = std::chrono::duration_cast<std::chrono::microseconds>(timeline_->Duration()).count();
-          }
-        }
-        while (encoder && !muxer.video.packet && !muxer.video.drained) {
-          auto output = Require(encoder->TryRead());
-          if (!output) break;
-          progress = true;
-          if (auto* format = std::get_if<VideoEncodeFormat>(&*output)) {
-            if (encoded_format && *encoded_format != *format) {
-              throw CameraError{CameraErrorCode::ConfigurationFailed, "The video encoder changed its output format."};
-            }
-            if (!encoded_format) {
-              muxer.video.description = MediaTrack{.id = 1, .kind = TrackKind::Video, .timescale = recording_timescale,
-                  .descriptions = {{.codec = format->codec, .framing = PacketFraming::LengthPrefixedNals,
-                      .initialization_data = format->initialization_data, .coded_width = format->width,
-                      .coded_height = format->height, .visible = VisibleRectangle(format->visible, crop)}},
-                  .rotation = static_cast<VideoRotation>(rotation)};
-              encoded_format = std::move(*format);
-            }
-          } else if (auto* next = std::get_if<EncodedPacket>(&*output)) {
-            if (!encoded_format) throw std::logic_error("The video encoder returned a packet before its format.");
-            if (lookahead) {
-              // Skipped capture frames extend the previous sample's presentation.
-              duration = next->pts.ticks - lookahead->pts.ticks;
-              muxer.video.packet = VideoPacket(*lookahead, duration);
-            }
-            lookahead = std::move(*next);
-          } else {
-            if (lookahead) {
-              if (video_end) duration = std::max<std::int64_t>(1, *video_end - lookahead->pts.ticks);
-              muxer.video.packet = VideoPacket(*lookahead, duration);
-              lookahead.reset();
-            }
-            muxer.video.drained = true;
-          }
-        }
-        while (audio_encoder && !muxer.audio.packet && !muxer.audio.drained) {
-          auto output = Require(audio_encoder->TryRead());
-          if (!output) break;
-          progress = true;
-          if (auto* format = std::get_if<AudioEncodeFormat>(&*output)) {
-            muxer.audio.description = MediaTrack{.id = 2, .kind = TrackKind::Audio, .timescale = format->sample_rate,
-                .descriptions = {{.codec = CodecId::Aac, .framing = PacketFraming::CodecPacket,
-                    .initialization_data = std::move(format->initialization_data), .sample_rate = format->sample_rate,
-                    .channel_count = audio_format->ChannelCount()}}};
-          } else if (auto* packet = std::get_if<EncodedPacket>(&*output)) {
-            muxer.audio.packet = ContainerPacket{.track_id = 2, .data = std::move(packet->data),
-                .pts = packet->pts, .dts = packet->dts.value_or(packet->pts), .duration = packet->duration,
-                .sync_sample = packet->key_frame};
-          } else if (auto* summary = std::get_if<AudioEncodeSummary>(&*output)) {
-            muxer.audio.audio_summary = std::move(*summary);
-          } else {
-            muxer.audio.drained = true;
-          }
-        }
-        progress |= muxer.Write(duration_ticks_, lookahead.has_value());
-        if (muxer.finished) return;
-        if (input) {
-          auto& frame = input->video;
-          if (!encoder) {
-            input_format = frame.format;
-            crop = input->crop;
-            rotation = input->rotation;
-            encoder.emplace(Require(VideoEncoder::Create({.input = input_format,
-                .frame_rate_numerator = frame_rate_numerator_, .frame_rate_denominator = frame_rate_denominator_,
-                .profile = H264Profile::Baseline,
-                .wakeup = wakeup, .input_storage = frame.Storage()})));
-          }
-          if (frame.format != input_format) {
-            Stop();
-            input.reset();
-            progress = true;
-            continue;
-          }
-          if (Require(encoder->TrySubmit(frame)) == SubmitStatus::Accepted) {
-            input.reset();
-            progress = true;
-          }
-        } else if (stopping && !draining) {
-          if (!encoder) throw CameraError{CameraErrorCode::Interrupted, "Recording stopped before the first video frame."};
-          Require(encoder->Finish());
-          draining = true;
-          progress = true;
-        }
-        if (!audio_input.empty()) {
-          auto& frame = audio_input.front();
-          if (!audio_encoder) {
-            audio_format = frame.format;
-            audio_encoder.emplace(Require(AudioEncoder::Create({.input = *audio_format, .wakeup = wakeup})));
-            next_audio_sample = frame.pts.Rescale(frame.format.sample_rate)->ticks;
-          }
-          // The first sample keeps its shared-clock offset. AAC then advances on a contiguous sample grid.
-          frame.pts = {*next_audio_sample, audio_format->sample_rate};
-          if (Require(audio_encoder->TrySubmit(frame)) == SubmitStatus::Accepted) {
-            *next_audio_sample += frame.sample_count;
-            audio_input.pop_front();
-            progress = true;
-          }
-        } else if (audio_eof && !audio_draining) {
-          if (!audio_encoder) {
-            throw CameraError{CameraErrorCode::Interrupted, "Recording stopped before the first audio sample."};
-          }
-          Require(audio_encoder->Finish());
-          audio_draining = true;
-          progress = true;
-        }
-      } while (progress);
+      while (state.Advance()) {}
     }
   }
+#endif
 
   OpenMuxer output_;
   const bool fragmented_;
   RecordingCompletion complete_;
   std::mutex mutex_;
+#ifndef __EMSCRIPTEN__
   std::condition_variable work_;
+#endif
   std::optional<RecordingFrame> pending_;
   std::optional<CameraError> failure_;
   std::optional<audio::AudioReader> microphone_;
   std::optional<RecordingTimeline> timeline_;
+#ifndef __EMSCRIPTEN__
   std::condition_variable_any audio_space_;
+  std::chrono::steady_clock::time_point audio_finish_deadline_;
+#endif
   std::optional<AudioFrame> pending_audio_;
   std::optional<std::chrono::nanoseconds> audio_cutoff_;
   std::optional<std::chrono::nanoseconds> audio_capture_end_;
   std::chrono::nanoseconds last_audio_sample_{};
-  std::chrono::steady_clock::time_point audio_finish_deadline_;
   bool audio_eof_ = false;
   std::uint64_t generation_ = 0;
   std::optional<std::chrono::microseconds> last_video_pts_;
@@ -627,7 +765,15 @@ private:
   std::chrono::microseconds nominal_frame_duration_{};
   std::atomic<std::int64_t> duration_ticks_ = 0;
   std::atomic<bool> finished_ = false;
+#ifdef __EMSCRIPTEN__
+  TaskScope recording_tasks_;
+  TaskHandle web_audio_task_;
+  TaskHandle web_finish_timeout_;
+  std::optional<CallbackCompletion<void>> web_waiter_;
+  bool web_audio_reading_ = false;
+#else
   std::thread worker_;
+#endif
 };
 
 template <class Destination>
@@ -675,7 +821,11 @@ Task<CameraResult<void>> RecordVideoTask(std::shared_ptr<CameraSessionData> owne
           std::function<void()> cancel = [weak = std::weak_ptr(recording)] {
             if (auto recording = weak.lock()) recording->Stop();
           };
+#ifdef __EMSCRIPTEN__
+          recording->Start(UseApplicationTaskScope());
+#else
           recording->Start();
+#endif
           owner->recording = recording;
           owner->frames->SetRecording(recording);
           CameraStatus value = owner->status;

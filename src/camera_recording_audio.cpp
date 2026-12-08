@@ -5,12 +5,14 @@
 
 #include <huxerui/camera.h>
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__) && !defined(__EMSCRIPTEN__)
 #include <time.h>
 #elif defined(__APPLE__)
 #include <CoreMedia/CoreMedia.h>
 #elif defined(_WIN32)
 #include <windows.h>
+#elif defined(__EMSCRIPTEN__)
+#include <emscripten.h>
 #endif
 
 namespace huxerui::camera::detail {
@@ -48,6 +50,13 @@ nanoseconds RecordingClockNow() {
                           .Rescale(capture_timescale);
     if (time) return nanoseconds(time->ticks);
   }
+#elif defined(__EMSCRIPTEN__)
+  return std::chrono::duration_cast<nanoseconds>(std::chrono::duration<double, std::milli>(emscripten_get_now()));
+#elif defined(__linux__)
+  timespec time{};
+  if (clock_gettime(CLOCK_MONOTONIC, &time) == 0) {
+    return std::chrono::seconds(time.tv_sec) + nanoseconds(time.tv_nsec);
+  }
 #endif
   throw CameraError{CameraErrorCode::Unavailable, "The shared camera and microphone clock is unavailable."};
 }
@@ -59,6 +68,10 @@ audio::CaptureClock RecordingCaptureClock() noexcept {
   return audio::CaptureClock::CoreMediaHostTime;
 #elif defined(_WIN32)
   return audio::CaptureClock::QueryPerformanceCounter;
+#elif defined(__EMSCRIPTEN__)
+  return audio::CaptureClock::MediaStreamTrackTime;
+#elif defined(__linux__)
+  return audio::CaptureClock::Monotonic;
 #endif
 }
 

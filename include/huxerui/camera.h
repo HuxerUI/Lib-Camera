@@ -488,20 +488,22 @@ public:
   /// @return NotReady when there is no live preview, or Unavailable when point control is unsupported.
   Task<CameraResult<void>> FocusAndMeterAsync(Point position, Size preview_size, PreviewOptions options = {}) const;
 
-  /// @brief Captures a JPEG photo through the platform still-photo output of the current camera.
+  /// @brief Captures a JPEG photo from the current camera.
   ///
   /// Start the lazy task from a UI event or Task. It checks readiness when it runs.
   /// Only one request is accepted at a time. Additional requests return OperationInProgress immediately.
   /// The target orientation and resolved mirror mode are fixed when the request is accepted.
   /// Success returns an independent ImageAsset with upright pixels, normal EXIF orientation, and scale 1.
-  /// Photo dimensions are negotiated by the capture output, independently of the preview's layout or Cover crop.
+  /// Android, iOS, macOS, and Windows use the platform still-photo output. Linux and Web use the latest
+  /// camera frame at the capture stream's resolution, with FlashMode::Off. Preview layout, crop, and frame
+  /// processing are independent of photo capture.
   /// Stopping, switching, backgrounding, or session failure ends a pending request with Interrupted.
   /// An individual photo error does not set CameraStatus::error or stop otherwise healthy preview capture.
   /// Task cancellation suppresses delivery while platform cleanup continues. Cleanup must finish before
   /// another request is accepted.
   /// No file or photo-library entry is created. Save EncodedBytes() with the SDK File APIs when needed.
   /// @param options JPEG quality, final mirroring, and flash mode for this request only.
-  /// @return A task yielding an owned JPEG image or CameraError. Unavailable indicates missing still-photo output,
+  /// @return A task yielding an owned JPEG image or CameraError. Unavailable indicates an unavailable photo source,
   /// an unavailable flash mode, or a request for flash while the torch is on. A pending torch adjustment
   /// prevents a flash photo with OperationInProgress. FlashMode::On requests flash subject to platform availability.
   /// @throws std::invalid_argument Before returning a task if quality, mirror mode, or flash mode is invalid.
@@ -530,7 +532,8 @@ public:
   /// When recording falls behind, Camera can skip input frames while preserving their elapsed capture time.
   ///
   /// Use a published GlTexture on Android, a PixelBufferTexture backed by NV12 or BGRA on iOS or macOS, or
-  /// an opaque D3D11Texture on Windows. iOS and macOS require even pixel dimensions.
+  /// an opaque D3D11Texture on Windows, a GdkTexture on Linux, or a VideoFrameTexture on Web.
+  /// Apple and Linux recording require even pixel dimensions. Linux and Web use the processed texture size.
   ///
   /// With no microphone, the recording has one video track starting at the first submitted frame.
   /// With a microphone in Starting or Running, Camera opens its sole PCM reader and releases it after
@@ -538,6 +541,8 @@ public:
   /// capture intent. Use capture-timed PCM, including any configured capture-time processing, in
   /// interleaved S16 mono or stereo at 44.1 or 48 kHz. Both tracks use the same capture clock and pause
   /// intervals. On stop, Camera finishes input at the capture cutoff and drains the processor and encoders.
+  /// Linux requires V4L2 timestamps on CLOCK_MONOTONIC and an ALSA microphone. Web requires camera captureTime
+  /// metadata and microphone PCM on the page clock, plus an available WebCodecs AAC-LC configuration.
   ///
   /// An encoding or I/O failure may leave partial output.
   /// @param destination New file in a writable directory. Camera creates it when the first encoded packet

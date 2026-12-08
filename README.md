@@ -1,11 +1,11 @@
 # HuxerUI Camera
 
-Camera preview, frame processing, JPEG photo capture, and video recording with optional microphone audio for HuxerUI applications on Android, iOS, macOS, and Windows.
+Camera preview, frame processing, analysis, and video recording with optional microphone audio for HuxerUI applications on Android, iOS, macOS, Windows, Linux, and supported browsers.
 
 Use `UseCamera` to control a camera session, `CameraPreview` to display it, and `CapturePhotoAsync` to take photos. Multiple previews can share one session with independent fitting and mirroring. Preview frames update without recomposing the UI on every frame.
 
-Linux (V4L2) and Web (getUserMedia and WebCodecs) provide camera preview and analysis. Still photos and recording
-are available on Android, iOS, macOS, and Windows.
+JPEG photo capture is available on all six platforms. Linux uses V4L2 and GStreamer, and Web uses
+getUserMedia and WebCodecs.
 
 The optional [analysis output](docs/camera-analysis-design.md) provides read-only CPU planes or compatible platform
 GPU frames. Set `CameraOptions::analysis` and subscribe with `CameraSession::SubscribeAnalysis`. Each backend
@@ -75,7 +75,7 @@ Configure capture through `CameraOptions`:
 | `active` | `true` | Starts or stops capture asynchronously. Capture suspends in the background. |
 | `facing` | Empty | Requires a front or rear camera when set. With both source options empty, Camera selects the platform default. |
 | `device_id` | Empty | Selects a specific camera by its enumerated ID. Leave `facing` empty when supplying an ID. |
-| `output_pixel_width`, `output_pixel_height` | Both `0` | Set both to positive pixel counts to size the shared preview and recording texture before rotation. Changing the pair reopens active capture and finishes any current recording. |
+| `output_pixel_width`, `output_pixel_height` | Both `0` | Leave both at zero on Linux and Web. On other platforms, set both to positive pixel counts to size the shared preview and recording texture before rotation. Changing the pair reopens active capture and finishes any current recording. |
 | `preferred_capture_pixel_width`, `preferred_capture_pixel_height` | Both `0` | Request the pixel dimensions of the source video stream. Matching ignores orientation. Set both to zero for the platform default. |
 | `preferred_capture_fps` | Empty | Request a positive, finite capture frame rate. The platform can choose a different rate or leave it under automatic control. |
 
@@ -173,13 +173,17 @@ View PhotoCapture(camera::CameraSession session, State<ImageAsset> photo) {
 }
 ```
 
-The result is an upright JPEG whose resolution is selected by the platform camera output. Preview size, fitting, and cropping do not affect the photo. Photo mirroring is independent of preview mirroring and defaults to `Off`. JPEG quality defaults to 90 and must be between 1 and 100; invalid options throw `std::invalid_argument` before returning the task.
+The result is an upright JPEG. Android, iOS, macOS, and Windows use the platform still-photo output.
+Linux and Web capture the latest camera frame at the active stream resolution and support `FlashMode::Off`.
+Preview size, fitting, cropping, and frame processing are independent of the photo. Photo mirroring defaults
+to `Off`. JPEG quality defaults to 90 and must be between 1 and 100. Invalid options throw
+`std::invalid_argument` before returning the task.
 
 Keep the original `ImageAsset` for saving. For photo review on Android, decode a separate thumbnail before displaying it: constraining an `Image` view's layout does not reduce the original bitmap's decoded dimensions. The [example](examples/preview/src/app.cpp) displays a thumbnail with a maximum edge of 2048 pixels while preserving the original JPEG for export.
 
 Only one photo request can be in progress per session. Additional requests return `OperationInProgress`; a session that is not ready returns `NotReady`. `capturing_photo` stays true until platform processing finishes, including after the caller cancels waiting. Stopping, switching cameras, backgrounding, or session failure interrupts a pending photo with `Interrupted`.
 
-A photo failure does not stop an otherwise healthy preview. A captured `ImageAsset` remains usable after the session closes. Devices that cannot provide still-photo output report `Unavailable` for photo requests. RAW, HDR, maximum sensor resolution, and metadata preservation are outside the current API's guarantees.
+A photo failure does not stop an otherwise healthy preview. A captured `ImageAsset` remains usable after the session closes. An unsupported photo source reports `Unavailable`. RAW, HDR, maximum sensor resolution, and metadata preservation are outside the current API's guarantees.
 
 ## Save a Photo
 
@@ -251,7 +255,9 @@ Poll `session.RecordedDuration()` on the UI thread for the current recording dur
 | `RandomAccessStream` | Transfers an empty writable stream and writes regular MP4 from offset zero. |
 | `OutputStream` | Transfers a fresh writable sequential stream and writes fragmented MP4. |
 
-Android recording requires API 28 or later.
+Android recording requires API 28 or later. Linux uses GTK 4.14 or later and requires Lib-Media's GStreamer H.264
+encoder plugins. Web requires an available WebCodecs H.264 configuration.
+Linux and Web record at the processed texture size.
 
 ## Use the Torch
 
@@ -276,13 +282,19 @@ drains its processor and both encoders, and closes the MP4. Keep microphone capt
 completes. The recorder releases the reader so a later task can use the same capture session. A device that cannot
 provide camera timestamps on the shared clock reports `Unavailable` for microphone recording.
 
+Linux microphone recording requires a V4L2 camera with monotonic timestamps, an ALSA input, and GStreamer's AAC
+encoder plugins. On Web, microphone capture requires a secure context and support for audio track processing.
+Synchronized recording requires camera `requestVideoFrameCallback()` metadata with `captureTime`, microphone PCM
+timestamped on the page clock, and WebCodecs AAC-LC encoding. Both tracks use the page clock for pause, resume, and
+stop. A missing encoder or incompatible clock fails the requested recording.
+
 `File` and `RandomAccessStream` write regular MP4 with known AAC priming and padding represented as presentation
 trim. `OutputStream` writes fragmented MP4 with the same audio and video timing and complete AAC access units,
 including any encoder priming and padding.
 
 For iOS, use an SDK that discovers the Swift packages at `platform/ios/Camera/` and `platform/ios/Media/`. Register `HuxerUI::Camera` on the application target. The SDK includes Camera's Media dependency in both the generated Swift package integration and the application core archive.
 
-For recording, publish a `GlTexture` on Android, a `PixelBufferTexture` with an NV12 or BGRA buffer on iOS or macOS, or an opaque `D3D11Texture` on Windows. Camera snapshots the processed frame before the next publication. The iOS and macOS backends convert BGRA to NV12 for the encoder.
+For recording, publish a `GlTexture` on Android, a `PixelBufferTexture` with an NV12 or BGRA buffer on iOS or macOS, an opaque `D3D11Texture` on Windows, a `GdkTexture` on Linux, or a `VideoFrameTexture` on Web. Camera snapshots the processed frame before the next publication. The iOS and macOS backends convert BGRA to NV12, and Linux converts the retained GDK frame to NV12 on the recording worker.
 
 ## Run the Example
 
@@ -306,7 +318,7 @@ On Windows, the backend uses Media Foundation capture and D3D11 preview textures
 ## Tests
 
 Configure with `-DHUXERUI_CAMERA_BUILD_TESTS=ON` and run `ctest --test-dir <build-directory> --output-on-failure`.
-On macOS, recording tests cover the three output types. The microphone tests use a synthetic input from the
+On macOS, recording tests cover the three output types. The macOS and Linux microphone tests use a synthetic input from the
 AudioCapture source checkout. On Windows, the suite includes JPEG corner checks for all stream rotations,
 all eight EXIF orientations, and final mirroring without opening a camera.
 

@@ -94,7 +94,7 @@ void TestSoundRecording(PhotoTestFixture& fixture, const MicrophoneTestContext& 
   const auto feed = [&](int blocks, bool offer_video) {
     for (int index = 0; index < blocks; ++index) {
       while (camera::detail::RecordingClockNow() < capture_time + 10ms) std::this_thread::sleep_for(1ms);
-      Check(run->Publish(audio::detail::mono_48k, audio::CaptureClock::CoreMediaHostTime,
+      Check(run->Publish(audio::detail::mono_48k, camera::detail::RecordingCaptureClock(),
                          {capture_time.count(), camera::detail::capture_timescale}, pcm),
             "The synthetic microphone could not deliver PCM.");
       if (offer_video && index % 3 == 0) {

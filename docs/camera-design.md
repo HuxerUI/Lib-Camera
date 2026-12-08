@@ -179,11 +179,13 @@ Applications that need an error page or startup indicator read `session.Status()
 
 A session accepts one still request at a time without queuing. It stays Running while `capturing_photo` is true; canceling the caller suppresses result delivery without admitting another capture before platform cleanup. Stop, switch, background, close, and reported session interruptions resolve accepted work as Interrupted. Ordinary photo errors stay local to that result and do not populate CameraStatus::error. Generation and request identity checks discard stale callbacks.
 
-The first format is JPEG, with quality 1–100 and scale 1. The capture target orientation and resolved mirror mode are frozen on acceptance. Each backend normalizes pixel orientation, optionally mirrors the upright pixels, and emits a JPEG that requires no EXIF rotation. Photo mirroring defaults to Off. Auto mirrors confirmed front cameras. Preview layout, crop, fit, and mirror settings have no effect on still capture. Capture output negotiates photo dimensions independently; maximum-resolution photography, HDR, RAW, metadata retention, and recording are outside this phase.
+The first format is JPEG, with quality 1–100 and scale 1. The capture target orientation and resolved mirror mode are frozen on acceptance. Each backend normalizes pixel orientation, optionally mirrors the upright pixels, and emits a JPEG that requires no EXIF rotation. Photo mirroring defaults to Off. Auto mirrors confirmed front cameras. Photo capture uses the camera image independently of preview layout, crop, fit, mirror settings, and frame processing. Maximum-resolution photography, HDR, RAW, and metadata retention are outside the JPEG contract.
 
 Android binds ImageCapture with Preview and performs JPEG normalization on a separate executor. The iOS and macOS implementations remain separate; each owns AVCapturePhotoOutput, a per-request delegate retained through final capture, and a photo processing queue. Stop completion waits for both preview release and photo cleanup. Unsupported preview/photo output combinations fall back to preview where configuration APIs can detect the limitation.
 
-The current SDK has no public callback-to-Task completion primitive. The private request stores one completion behind a condition variable; RunWorker bridges that completion through the SDK's existing cancellation and UI-dispatch contract. Platform callbacks never directly resume coroutine frames. At most one such wait belongs to a session, and interruption releases it independently of platform cleanup.
+Linux and Web use the latest unprocessed camera frame at the active stream resolution and support flash Off. The UI thread acquires a snapshot from the backend's capture texture using `ExternalTexture::SnapshotAsync()`. Camera applies the requested photo mirror and encodes the resulting bitmap as JPEG using `Bitmap::EncodeAsync()`. The snapshot owns its frame through readback, including across later publications.
+
+Camera bridges the backend callback through `AwaitCallback()`. Interruption completes the caller's wait, and the session retains the request until the backend finishes cleanup. Stopping the Linux or Web backend releases live capture and waits for any outstanding snapshot and JPEG encoding work before reporting completion.
 
 Saving is composed with the SDK File and FilePicker APIs. Write ImageAsset::EncodedBytes() to an application-owned file, or prepare a temporary file and pass it to FilePicker::SaveFileAsync() for user-directed export. CameraSession does not add a duplicate SavePhotoAsync wrapper, select paths, or create photo-library entries. The example supports capture, photo review, and file export. See README.md for complete English usage examples and validation scope.
 
@@ -307,16 +309,11 @@ Still capture uses the engine's preferred photo source and an in-memory JPEG sin
 
 Automated image tests check all four corners for four stream rotations, all eight EXIF orientations, EXIF precedence, and final mirroring. Optional device tests cover frame publication, JPEG capture, pending-operation stops, strict facing selection, and restart. Device removal, permission revocation during capture, multiple GPU adapters, and sustained performance still require separate validation.
 
-### Other Platforms
+### Linux and Web Recording
 
-| Platform | Future integration direction | Separate validation required |
-| --- | --- | --- |
-| Linux | Choose `GdkTexture`, `GlTexture`, or `PixelTexture` according to capture output | Actual capture API, DMA-BUF synchronization, drivers, destruction thread |
-| Web | Adapt captured frames to VideoFrame and publish through `VideoFrameTexture` | Browser support, the relationship between permission requests and media acquisition, main-thread constraints |
+Linux publishes V4L2 preview frames as immutable GDK memory textures. The recorder acquires the processed `linux::GdkTexture` frame before the next publication and converts it to NV12 on the recording worker. For microphone recording it uses V4L2 frames marked with `V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC` and ALSA PCM on the same clock. The GStreamer video and audio encoders feed the shared MP4 muxer.
 
-Linux and Web remain future directions, with buildable implementations that report Unavailable.
-
-Web authorization may be tied to acquiring a media stream. Do not assume an independent CheckPermission call resolves that relationship. Verify the SDK permission contract against actual browser behavior before implementing Web support. At this stage, do not add a second permission API or a hidden DOM preview backend.
+Web uses the video frame callback's page-relative `captureTime` for synchronization and validates the microphone's timestamp origin against the page clock. Pause and stop set a shared capture cutoff, and the recorder clips PCM at the sample boundary. The browser main thread owns VideoFrame acquisition, encoding, and muxing. The shared recording step advances in response to camera frames, asynchronously read PCM, codec readiness, and stop requests.
 
 ## Permissions and Errors
 

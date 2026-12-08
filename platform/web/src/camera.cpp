@@ -1,4 +1,5 @@
 #include "camera_internal.h"
+#include "camera_texture_photo.h"
 
 #include <emscripten.h>
 #include <emscripten/val.h>
@@ -62,12 +63,6 @@ EM_JS(EM_VAL, CreateBrowserCapture, (unsigned id, const char* facing, const char
     track.addEventListener("ended", () => {
       if (!state.stopped) Module._huxerui_camera_web_error(id, Emval.toHandle("DeviceDisconnected"));
     }, {once: true});
-    const video = document.createElement("video");
-    state.video = video;
-    video.muted = true;
-    video.playsInline = true;
-    video.srcObject = stream;
-    await video.play();
     const settings = track.getSettings();
     const actualFacing = settings.facingMode ?? (navigator.mediaDevices.getSupportedConstraints().facingMode ? side : "");
     let last = -1;
@@ -87,6 +82,13 @@ EM_JS(EM_VAL, CreateBrowserCapture, (unsigned id, const char* facing, const char
       }
     };
 
+    const video = document.createElement("video");
+    state.video = video;
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    await video.play();
+
     const schedule = () => {
       if (state.stopped) return;
       state.callback = video.requestVideoFrameCallback ? video.requestVideoFrameCallback(next) : requestAnimationFrame(next);
@@ -99,8 +101,10 @@ EM_JS(EM_VAL, CreateBrowserCapture, (unsigned id, const char* facing, const char
           last = timestamp;
           const frame = new VideoFrame(video, {timestamp: Math.round(timestamp * 1e6)});
           try {
+            // captureTime is relative to the page clock. mediaTime belongs to this video element.
+            const captureTime = Number.isFinite(metadata?.captureTime) ? metadata.captureTime : -1;
             Module._huxerui_camera_web_sample(id, Emval.toHandle(frame), Emval.toHandle(readPixels),
-                settings.frameRate || 0, Emval.toHandle(settings.deviceId || ""), Emval.toHandle(actualFacing));
+                settings.frameRate || 0, Emval.toHandle(settings.deviceId || ""), Emval.toHandle(actualFacing), captureTime);
           } finally {
             frame.close();
           }
@@ -202,6 +206,8 @@ public:
 
   ~BrowserCapture() { Stop(); }
 
+  std::shared_ptr<ExternalTexture> PhotoTexture() const { return texture_; }
+
   void Start(std::optional<Facing> facing, const std::optional<std::string>& device, const CapturePreferences& preferred) {
     state_ = val::take_ownership(CreateBrowserCapture(id_, facing ? (*facing == Facing::Front ? "user" : "environment") : "",
         device ? device->c_str() : "", preferred.pixel_width, preferred.pixel_height, preferred.fps.value_or(0)));
@@ -228,7 +234,8 @@ public:
     Stop();
   }
 
-  void Sample(const val& frame, const val& read_pixels, double fps, std::string device_id, std::optional<Facing> facing) {
+  void Sample(const val& frame, const val& read_pixels, double fps, std::string device_id,
+              std::optional<Facing> facing, double capture_time_ms) {
     const auto width = frame["displayWidth"].as<std::uint32_t>();
     const auto height = frame["displayHeight"].as<std::uint32_t>();
     if (!width || !height || width > 8192 || height > 8192) return;
@@ -271,7 +278,12 @@ public:
 
     ProcessedFrame result{.output = {.texture = texture_}};
     if (frames_) {
-      auto processed = frames_->Process(producer_, result.output, timestamp, width, height);
+      std::optional<std::chrono::nanoseconds> synchronized_time;
+      if (capture_time_ms >= 0) {
+        synchronized_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double, std::milli>(capture_time_ms));
+      }
+      auto processed = frames_->Process(producer_, result.output, timestamp, width, height, synchronized_time);
       if (!processed.Succeeded()) {
         changed_({.state = SessionState::Failed, .error = processed.Error()}, full_texture_crop);
         Stop();
@@ -324,12 +336,18 @@ public:
   }
 
   void Stop(std::function<void()> completed) override {
+    completed = photos_.AfterCleanup(std::move(completed));
     if (auto capture = std::exchange(capture_, {})) capture->Stop();
     if (completed) completed();
   }
 
+  void CapturePhoto(PhotoOptions options, std::function<void(CameraResult<ImageAsset>)> completed) override {
+    photos_.Capture(capture_ ? capture_->PhotoTexture() : nullptr, options, std::move(completed));
+  }
+
 private:
   std::shared_ptr<BrowserCapture> capture_;
+  TexturePhotoCapture photos_;
 };
 
 } // namespace
@@ -341,7 +359,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE void huxerui_camera_web_error(unsigned id, EM_VA
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void huxerui_camera_web_sample(unsigned id, EM_VAL sample, EM_VAL read_pixels,
-                                                              double fps, EM_VAL device, EM_VAL facing_mode) {
+                                                              double fps, EM_VAL device, EM_VAL facing_mode,
+                                                              double capture_time_ms) {
   auto frame = val::take_ownership(sample);
   auto reader = val::take_ownership(read_pixels);
   auto device_id = val::take_ownership(device);
@@ -354,7 +373,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void huxerui_camera_web_sample(unsigned id, EM_V
       std::optional<Facing> facing;
       if (name == "user") facing = Facing::Front;
       else if (name == "environment") facing = Facing::Back;
-      capture->Sample(frame, reader, fps, device_id.as<std::string>(), facing);
+      capture->Sample(frame, reader, fps, device_id.as<std::string>(), facing, capture_time_ms);
     } catch (...) {
       capture->Error("CaptureFailed");
     }

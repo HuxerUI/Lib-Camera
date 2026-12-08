@@ -1,4 +1,6 @@
 #include "camera_internal.h"
+#include "camera_recording_frame.h"
+#include "camera_texture_photo.h"
 #include "analysis_dmabuf.h"
 
 #include <linux/videodev2.h>
@@ -320,6 +322,11 @@ public:
   CaptureRun(CameraBackend::StatusCallback changed, std::shared_ptr<FramePipeline> frames)
       : changed_(std::move(changed)), frames_(std::move(frames)) {}
 
+  std::shared_ptr<ExternalTexture> PhotoTexture() {
+    std::lock_guard lock(mutex_);
+    return stopping_ ? nullptr : photo_texture_;
+  }
+
   void Stop(std::function<void()> completed) {
     std::unique_lock lock(mutex_);
     stopping_ = true;
@@ -343,6 +350,7 @@ public:
     {
       std::lock_guard lock(mutex_);
       finished_ = true;
+      photo_texture_.reset();
       completed.swap(completed_);
     }
     for (const auto& callback : completed) callback();
@@ -384,7 +392,12 @@ private:
         : stride * (format->height - 1) + format->width * (packed ? 2u : 1u);
     const auto range = format->quantization == V4L2_QUANTIZATION_FULL_RANGE ? media::ColorRange::Full
         : format->quantization == V4L2_QUANTIZATION_LIM_RANGE ? media::ColorRange::Limited : media::ColorRange::Unknown;
-    const auto texture = std::make_shared<linux::PixelTexture>(Size{static_cast<float>(format->width), static_cast<float>(format->height)});
+    const auto texture = std::make_shared<linux::GdkTexture>(
+        Size{static_cast<float>(format->width), static_cast<float>(format->height)});
+    {
+      std::lock_guard lock(mutex_);
+      photo_texture_ = texture;
+    }
     std::vector<std::byte> rgba(static_cast<std::size_t>(format->width) * format->height * 4);
     FrameProducer producer;
     std::optional<ProcessedFrame> published;
@@ -466,10 +479,12 @@ private:
             }
           }, sample.sequence);
           ConvertPreview(pixels, *format, rgba);
-          texture->Publish({static_cast<int>(format->width), static_cast<int>(format->height),
-                            static_cast<std::size_t>(format->width) * 4, linux::PixelFormat::Rgba8888, rgba});
+          PublishLinuxRgbaFrame(*texture, static_cast<int>(format->width), static_cast<int>(format->height), rgba);
           if (frames_) {
-            auto processed = frames_->Process(producer, {.texture = texture}, time, format->width, format->height);
+            const auto synchronized_time = (sample.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) ==
+                V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC ? std::optional{time} : std::nullopt;
+            auto processed = frames_->Process(producer, {.texture = texture}, time, format->width, format->height,
+                                              synchronized_time);
             if (!processed.Succeeded()) throw processed.Error();
             if (processed.Value().output.texture && processed.Value() != published) {
               published = std::move(processed).Value();
@@ -498,6 +513,7 @@ private:
   std::atomic<bool> stopping_ = false;
   std::mutex mutex_;
   bool finished_ = false;
+  std::shared_ptr<ExternalTexture> photo_texture_;
   std::vector<std::function<void()>> completed_;
 };
 
@@ -524,12 +540,18 @@ public:
   }
 
   void Stop(std::function<void()> completed) override {
+    completed = photos_.AfterCleanup(std::move(completed));
     if (auto run = std::exchange(run_, {})) run->Stop(std::move(completed));
     else if (completed) completed();
   }
 
+  void CapturePhoto(PhotoOptions options, std::function<void(CameraResult<ImageAsset>)> completed) override {
+    photos_.Capture(run_ ? run_->PhotoTexture() : nullptr, options, std::move(completed));
+  }
+
 private:
   std::shared_ptr<CaptureRun> run_;
+  TexturePhotoCapture photos_;
 };
 
 } // namespace

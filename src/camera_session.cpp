@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <condition_variable>
-#include <mutex>
 #include <utility>
 
 #include <huxerui/app.h>
@@ -56,25 +54,7 @@ void InterruptRequests(const std::shared_ptr<CameraControlRequest>& first,
 } // namespace
 
 struct PhotoRequest {
-  std::mutex mutex;
-  std::condition_variable ready;
-  std::optional<CameraResult<ImageAsset>> result;
-
-  void Complete(CameraResult<ImageAsset> value) {
-    {
-      std::lock_guard lock(mutex);
-      if (result)
-        return;
-      result = std::move(value);
-    }
-    ready.notify_all();
-  }
-
-  CameraResult<ImageAsset> Wait() {
-    std::unique_lock lock(mutex);
-    ready.wait(lock, [this] { return result.has_value(); });
-    return *result;
-  }
+  CallbackCompletion<CameraResult<ImageAsset>> completion;
 };
 
 CameraSessionData::CameraSessionData(State<CameraStatus> value, TaskScope scope, ApplicationHandle app)
@@ -219,7 +199,7 @@ void CameraSessionData::ApplyExposureCompensation() {
 
 void CameraSessionData::InterruptPhoto() {
   if (photo) {
-    photo->Complete(
+    photo->completion.Complete(
         CameraResult<ImageAsset>::Failure({CameraErrorCode::Interrupted, "Photo capture was interrupted."}));
   }
 }
@@ -245,7 +225,7 @@ void CameraSessionData::BeginPhoto(PhotoOptions options, const std::shared_ptr<P
       CameraStatus value = owner->status;
       value.capturing_photo = false;
       owner->status = std::move(value);
-      request->Complete(std::move(result));
+      request->completion.Complete(std::move(result));
     });
   };
   try {
@@ -507,10 +487,12 @@ Task<CameraResult<ImageAsset>> CapturePhoto(std::shared_ptr<CameraSessionData> o
           {CameraErrorCode::Unavailable, "The requested flash mode is unavailable."});
     }
   }
-  auto request = std::make_shared<PhotoRequest>();
-  owner->BeginPhoto(options, request);
-  // Let the SDK own coroutine resumption and cancellation; platform callbacks never resume a frame directly.
-  co_return co_await RunWorker([request] { return request->Wait(); });
+  co_return co_await AwaitCallback<CameraResult<ImageAsset>>(
+      [owner = std::move(owner), options](CallbackCompletion<CameraResult<ImageAsset>> complete) -> std::function<void()> {
+        // Canceling the wait must leave the backend in charge of capture cleanup.
+        owner->BeginPhoto(options, std::make_shared<PhotoRequest>(PhotoRequest{std::move(complete)}));
+        return {};
+      });
 }
 
 Task<CameraResult<void>> SetZoomRatio(std::shared_ptr<CameraSessionData> owner, float ratio) {
