@@ -226,7 +226,9 @@ void TestFrameProcessorFactory() {
         ++factory_calls;
         auto count = std::make_shared<int>(0);
         last_instance = count;
-        return [count = std::move(count)](const PreviewOutput& source, std::chrono::nanoseconds) {
+        return [count = std::move(count), timestamp](const PreviewOutput& source, const FrameTiming& timing) {
+          Check(timing.capture_time == timestamp && !timing.recording_time,
+                "Preview-only processing must receive only the capture timestamp.");
           auto output = source;
           output.rotation = ++*count == 1 ? PreviewRotation::R90 : PreviewRotation::R180;
           return CameraResult<PreviewOutput>::Success(std::move(output));

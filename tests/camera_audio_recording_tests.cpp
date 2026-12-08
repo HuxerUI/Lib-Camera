@@ -64,6 +64,15 @@ void TestSoundRecording(PhotoTestFixture& fixture, const MicrophoneTestContext& 
   using namespace huxerui::media;
   using namespace std::chrono_literals;
   const auto owner = fixture.context.owner;
+  FrameTiming observed{};
+  auto factory = std::make_shared<const FrameProcessorFactory>([&](std::uint32_t, std::uint32_t) -> FrameProcessor {
+    return [&](const PreviewOutput& frame, const FrameTiming& timing) {
+      observed = timing;
+      return CameraResult<PreviewOutput>::Success(frame);
+    };
+  });
+  owner->frames = std::make_shared<camera::detail::FramePipeline>(
+      CameraOptions{.frame_processor_factory = std::move(factory)});
   Check(input.session && input.run, "The synthetic microphone did not start.");
   auto microphone = *input.session;
   std::optional<CameraResult<void>> result;
@@ -89,7 +98,16 @@ void TestSoundRecording(PhotoTestFixture& fixture, const MicrophoneTestContext& 
                          {capture_time.count(), camera::detail::capture_timescale}, pcm),
             "The synthetic microphone could not deliver PCM.");
       if (offer_video && index % 3 == 0) {
-        TakeRecordingResult(owner->frames->Process(producer, {.texture = video}, capture_time, 64, 64, capture_time));
+        const auto source_time = capture_time + 10s;
+        TakeRecordingResult(owner->frames->Process(producer, {.texture = video}, source_time, 64, 64, capture_time));
+        Check(observed.capture_time == source_time, "The processor must receive the source's capture clock.");
+        if (capture_time == start) {
+          Check(observed.recording_time && *observed.recording_time > 0us && *observed.recording_time < 10s,
+                "The first video timestamp must use the microphone clock and retain its offset from recording start.");
+        }
+        if (owner->status->recording_paused) {
+          Check(!observed.recording_time, "Paused frames must have no timestamp on the audio and video timeline.");
+        }
       }
       capture_time += 10ms;
       fixture.Drain();
@@ -162,7 +180,6 @@ void TestRecordingsWithSound() {
           .use_sdk_permission = false};
     });
   }, TestMicrophone(&microphone, std::move(processor)));
-  fixture.context.owner->frames = std::make_shared<camera::detail::FramePipeline>(CameraOptions{});
   const File file((directory.path / "audio.mp4").u8string());
   const File seekable((directory.path / "audio-seekable.mp4").u8string());
   const File sequential((directory.path / "audio-fragmented.mp4").u8string());

@@ -215,12 +215,14 @@ Your application owns temporary-file cleanup. Keep the file available until writ
 
 ## Process and Record Video
 
-Pass a retained `FrameProcessorFactory` to `CameraOptions::frame_processor_factory`. Each frame producer calls the factory with the source texture's pixel width and height on its first usable frame. It retains the returned processor until the producer retires or the input dimensions change. The processor receives the published source texture, its geometry, and the capture timestamp. Return a published texture and its matching geometry. Preview and recording use the same result. Reuse the output texture identity across frames with stable geometry so frame updates only redraw the texture. Keep the factory identity stable during capture and update synchronized effect parameters to change an effect while recording.
+Pass a retained `FrameProcessorFactory` to `CameraOptions::frame_processor_factory`. Each frame producer calls the factory with the source texture's pixel width and height on its first usable frame. It retains the returned processor until the producer retires or the input dimensions change. The processor receives the published source texture, its geometry, and a `FrameTiming` value. Return a published texture and its matching geometry. Preview and recording use the same result. Reuse the output texture identity across frames with stable geometry so frame updates only redraw the texture. Keep the factory identity stable during capture and update synchronized effect parameters to change an effect while recording.
+
+Use `FrameTiming::capture_time` for effects timed to camera capture. For effects timed to a recording, use `FrameTiming::recording_time`. It is the current frame's presentation time in microseconds, excluding pause gaps. Camera uses that value for the frame's encoder timestamp if it submits the frame. The value is empty during preview-only capture, pauses, and finalization.
 
 ```cpp
 static const auto factory = std::make_shared<const camera::FrameProcessorFactory>(
     [](std::uint32_t, std::uint32_t) -> camera::FrameProcessor {
-      return [](const camera::PreviewOutput& input, std::chrono::nanoseconds) {
+      return [](const camera::PreviewOutput& input, const camera::FrameTiming&) {
         auto output = input;
         output.crop = {0.125F, 0.125F, 0.75F, 0.75F};
         return camera::CameraResult<camera::PreviewOutput>::Success(std::move(output));

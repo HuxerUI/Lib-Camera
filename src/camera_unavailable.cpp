@@ -51,8 +51,12 @@ void InstallPlatformCamera(ApplicationContext& context) {
 
 #endif
 
-void FramePipeline::OfferRecordingFrame(const PreviewOutput&, std::chrono::nanoseconds,
-                                        std::optional<std::chrono::nanoseconds>) {}
+std::optional<RecordingFrameTiming> FramePipeline::PrepareRecordingFrame(
+    std::chrono::nanoseconds, std::optional<std::chrono::nanoseconds>) {
+  return {};
+}
+
+void FramePipeline::OfferRecordingFrame(const PreviewOutput&, const RecordingFrameTiming&) {}
 
 std::chrono::microseconds CameraSessionData::RecordedDuration() const noexcept { return {}; }
 void CameraSessionData::SetRecordingPaused(bool) {}

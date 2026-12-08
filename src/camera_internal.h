@@ -19,6 +19,14 @@ inline constexpr char camera_module_name[] = "camera/Session";
 
 class VideoRecording;
 
+struct RecordingFrameTiming {
+  std::shared_ptr<VideoRecording> recording;
+  std::chrono::microseconds pts;
+  std::chrono::microseconds origin;
+  std::optional<std::chrono::microseconds> previous_pts;
+  std::uint64_t generation;
+};
+
 using CameraDevicesResult = CameraResult<std::vector<CameraDevice>>;
 CameraError CameraPermissionError(PermissionStatus permission);
 
@@ -97,8 +105,9 @@ public:
   void SetRecording(std::shared_ptr<VideoRecording> recording);
 
 private:
-  void OfferRecordingFrame(const PreviewOutput& output, std::chrono::nanoseconds capture_time,
-                           std::optional<std::chrono::nanoseconds> synchronized_time);
+  std::optional<RecordingFrameTiming> PrepareRecordingFrame(std::chrono::nanoseconds capture_time,
+      std::optional<std::chrono::nanoseconds> synchronized_time);
+  static void OfferRecordingFrame(const PreviewOutput& output, const RecordingFrameTiming& timing);
 
   std::shared_ptr<const FrameProcessorFactory> factory_;
   std::shared_ptr<AnalysisHub> analysis_;

@@ -210,10 +210,21 @@ struct PreviewOutput {
   bool operator==(const PreviewOutput&) const = default;
 };
 
+/// @brief Capture and recording timestamps for a frame passed to FrameProcessor.
+struct FrameTiming {
+  /// The frame timestamp in nanoseconds on the capture source's clock.
+  std::chrono::nanoseconds capture_time{};
+  /// The frame's presentation time in microseconds on the active recording timeline, excluding pause gaps.
+  /// Empty when the frame has no position on that timeline, including during preview-only capture, pauses,
+  /// and finalization. With microphone audio, the first video frame can have a positive timestamp.
+  /// The recorder can skip a frame with a timestamp when it falls behind.
+  std::optional<std::chrono::microseconds> recording_time;
+};
+
 /// @brief Processes a camera frame for both live preview and video recording.
 ///
-/// The platform serializes frame callbacks. `input` holds the published source texture and
-/// its geometry. `capture_time` is the frame timestamp in nanoseconds on the capture source's clock.
+/// The platform serializes frame callbacks. `input` holds the published source texture and its geometry.
+/// For frames submitted to the encoder, the recorder uses `timing.recording_time` as their presentation timestamp.
 /// Read the source during the callback and acquire a snapshot if its pixels must outlive the call. Any
 /// shared effect parameters read on the frame queue must be synchronized with writes from other threads.
 ///
@@ -224,9 +235,9 @@ struct PreviewOutput {
 /// next callback. Serialize other publications to the returned texture with this work.
 ///
 /// Returning an error or throwing fails the capture session and exposes the diagnostic through CameraStatus::error.
-/// @see FrameProcessorFactory, PreviewOutput
+/// @see FrameProcessorFactory, FrameTiming, PreviewOutput
 using FrameProcessor = std::function<CameraResult<PreviewOutput>(
-    const PreviewOutput& input, std::chrono::nanoseconds capture_time)>;
+    const PreviewOutput& input, const FrameTiming& timing)>;
 
 /// @brief Creates a processor when a frame producer delivers its first usable frame.
 ///

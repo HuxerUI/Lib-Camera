@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
+#include <future>
 #include <iostream>
 
 #include "camera_recording_test_fixture.h"
@@ -51,10 +54,33 @@ void TestRecordingPause(PhotoTestFixture& fixture, const File& file) {
   using namespace std::chrono_literals;
   using namespace huxerui::media;
   const auto owner = fixture.context.owner;
-  owner->frames = std::make_shared<camera::detail::FramePipeline>(CameraOptions{});
+  FrameTiming observed{};
+  bool pause_during_processing = false;
+  auto factory = std::make_shared<const FrameProcessorFactory>([&](std::uint32_t, std::uint32_t) -> FrameProcessor {
+    return [&](const PreviewOutput& input, const FrameTiming& timing) {
+      observed = timing;
+      if (pause_during_processing) {
+        owner->SetRecordingPaused(true);
+        owner->SetRecordingPaused(false);
+      }
+      return CameraResult<PreviewOutput>::Success(input);
+    };
+  });
+  owner->frames = std::make_shared<camera::detail::FramePipeline>(
+      CameraOptions{.frame_processor_factory = std::move(factory)});
+  // Hold the recording worker in the muxer so the producer can fill the pending frame slot.
+  auto file_stream = std::make_shared<OutputStream>(TakeRecordingResult(file.OpenWrite()));
+  const auto writing = std::make_shared<std::atomic<bool>>(false);
+  std::promise<void> unblock_writer;
+  auto output = OutputStream::FromWriter(
+      [file_stream, writing, unblocked = unblock_writer.get_future().share()](std::span<const std::byte> bytes) {
+        *writing = true;
+        unblocked.wait();
+        return file_stream->Write(bytes);
+      }, [file_stream] { return file_stream->Close(); });
   std::optional<CameraResult<void>> result;
-  auto task = fixture.context.callers->Launch([owner, file, &result]() -> Task<void> {
-    result = co_await camera::detail::RecordVideo(owner, file);
+  auto task = fixture.context.callers->Launch([owner, output = std::move(output), &result]() mutable -> Task<void> {
+    result = co_await camera::detail::RecordVideo(owner, std::move(output));
   });
   fixture.Drain();
   Check(owner->status->recording_video, "Recording did not start.");
@@ -68,16 +94,39 @@ void TestRecordingPause(PhotoTestFixture& fixture, const File& file) {
   const auto preview = TakeRecordingResult(owner->frames->Process(producer, {.texture = unpublished}, 1s, 64, 64));
   Check(preview.output.texture == unpublished && preview.source_crop == camera::detail::full_texture_crop,
         "Preview must continue at the original geometry while recording is paused.");
+  Check(observed.capture_time == 1s && !observed.recording_time, "Paused frames must have no recording timestamp.");
   owner->SetRecordingPaused(false);
   Check(!owner->status->recording_paused, "Resuming must clear the pause state.");
 
+  pause_during_processing = true;
+  TakeRecordingResult(owner->frames->Process(producer, {.texture = unpublished}, 2s, 64, 64));
+  pause_during_processing = false;
+  Check(observed.recording_time == 0us, "The interrupted frame must have received its candidate timestamp.");
+
   const auto input = SolidTexture(255, 0);
+  std::vector<std::chrono::microseconds> offered_pts;
   std::chrono::microseconds timestamp = 17s;
+  const auto offer_video = [&](std::chrono::milliseconds step) {
+    TakeRecordingResult(owner->frames->Process(producer, {.texture = input}, timestamp, 64, 64));
+    Check(observed.recording_time.has_value(), "An active recording frame must receive a presentation timestamp.");
+    offered_pts.push_back(*observed.recording_time);
+    timestamp += step;
+  };
+  offer_video(1ms);
+  Check(offered_pts.front() == 0us, "A frame interrupted by a pause and resume must not set the timeline origin.");
+  fixture.platform.Await(fixture.runtime, [&] { return *writing || result.has_value(); });
+  Check(!result, "Recording ended before reaching the output stream.");
+  offer_video(1ms);
+  const auto skipped = TakeRecordingResult(owner->frames->Process(producer, {.texture = unpublished}, timestamp, 64, 64));
+  Check(skipped.output.texture == unpublished && observed.recording_time == 2ms,
+        "A frame skipped by the recorder must still receive its presentation timestamp for preview.");
+  timestamp += 1ms;
+  unblock_writer.set_value();
+
   const auto capture_until = [&](std::chrono::microseconds duration, std::chrono::milliseconds step) {
     fixture.platform.Await(fixture.runtime, [&] {
       if (result || owner->RecordedDuration() > duration) return true;
-      TakeRecordingResult(owner->frames->Process(producer, {.texture = input}, timestamp, 64, 64));
-      timestamp += step;
+      offer_video(step);
       return false;
     });
     Check(!result, "Recording ended before it was stopped.");
@@ -93,6 +142,8 @@ void TestRecordingPause(PhotoTestFixture& fixture, const File& file) {
   owner->StopRecording();
   owner->SetRecordingPaused(false);
   Check(!owner->status->recording_paused, "Stopping a paused recording must clear the pause state.");
+  TakeRecordingResult(owner->frames->Process(producer, {.texture = unpublished}, timestamp, 64, 64));
+  Check(!observed.recording_time, "Frames processed during finalization must have no recording timestamp.");
   fixture.platform.Await(fixture.runtime, [&] { return result.has_value(); });
   TakeRecordingResult(std::move(*result));
   fixture.Drain();
@@ -101,8 +152,15 @@ void TestRecordingPause(PhotoTestFixture& fixture, const File& file) {
   const auto duration = owner->RecordedDuration();
   Check(duration > before_pause && duration < 30s, "The recording timeline must exclude the pause gap.");
   auto demuxer = TakeRecordingResult(MediaDemuxer::Open(TakeRecordingResult(file.OpenRandomAccess())));
-  const auto written_duration = demuxer.Duration();
-  Check(written_duration && *written_duration == MediaTimestamp{duration.count(), 1'000'000},
+  while (const auto item = TakeRecordingResult(demuxer.Read())) {
+    if (const auto* packet = std::get_if<ContainerPacket>(&*item)) {
+      const auto pts = packet->pts ? packet->pts->Rescale(1'000'000) : std::nullopt;
+      Check(pts && std::ranges::find(offered_pts, std::chrono::microseconds(pts->ticks)) != offered_pts.end(),
+            "Each recorded frame must use the presentation timestamp received by the processor.");
+    }
+  }
+  const auto written_range = demuxer.PresentationRange(demuxer.Tracks().front().id);
+  Check(written_range && written_range->end == MediaTimestamp{duration.count(), 1'000'000},
         "Reported duration must match the MP4 after resuming.");
 }
 
@@ -222,8 +280,9 @@ void TestRecording() {
   auto factory = std::make_shared<const FrameProcessorFactory>([&](std::uint32_t width, std::uint32_t height) -> FrameProcessor {
     Check(width == 64 && height == 64, "The recording factory must receive the source frame size.");
     ++factory_calls;
-    return [green = SolidTexture(0, 255, 128, 96)](const PreviewOutput&, std::chrono::nanoseconds timestamp) {
-      Check(timestamp == std::chrono::seconds(17), "The frame processor received the wrong capture timestamp.");
+    return [green = SolidTexture(0, 255, 128, 96)](const PreviewOutput&, const FrameTiming& timing) {
+      Check(timing.capture_time == std::chrono::seconds(17), "The frame processor received the wrong capture timestamp.");
+      Check(timing.recording_time == std::chrono::microseconds{}, "Each recording must start on a fresh timeline.");
       return CameraResult<PreviewOutput>::Success({.texture = green, .crop = {0.125F, 0.125F, 0.75F, 0.75F},
                                                   .rotation = PreviewRotation::R90, .mirrored = true});
     };

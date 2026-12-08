@@ -55,7 +55,6 @@ struct RecordingFrame {
   VideoFrame video;
   Rect crop;
   PreviewRotation rotation;
-  std::uint64_t generation;
 };
 
 using OpenMuxer = std::function<MediaMuxer(std::span<const MediaTrack>)>;
@@ -218,6 +217,8 @@ public:
       frame_rate_numerator_ = numerator / divisor;
       frame_rate_denominator_ = scale / divisor;
     }
+    nominal_frame_duration_ = std::chrono::microseconds(
+        std::int64_t{recording_timescale} * frame_rate_denominator_ / frame_rate_numerator_);
   }
 
   ~VideoRecording() {
@@ -298,42 +299,64 @@ public:
     Signal();
   }
 
-  void Offer(const PreviewOutput& output, std::chrono::nanoseconds capture_time,
-             std::optional<std::chrono::nanoseconds> synchronized_time) {
-    std::uint64_t generation;
+  std::optional<RecordingFrameTiming> PrepareFrame(std::chrono::nanoseconds capture_time,
+      std::optional<std::chrono::nanoseconds> synchronized_time) {
+    std::lock_guard lock(mutex_);
+    if (stopping_ || paused_) return {};
+    if (timeline_) {
+      if (!synchronized_time) {
+        failure_ = CameraError{CameraErrorCode::Unavailable, "The camera does not supply a microphone-compatible capture clock."};
+        stopping_ = true;
+        Signal();
+        return {};
+      }
+      const auto time = timeline_->Map(*synchronized_time);
+      if (!time) return {};
+      capture_time = *time;
+    }
+
+    const auto captured = std::chrono::duration_cast<std::chrono::microseconds>(capture_time);
+    auto origin = !timeline_ && !last_video_pts_ ? captured : video_origin_;
+    auto pts = captured - origin;
+    if (last_video_pts_) {
+      if (pts <= *last_video_pts_) return {};
+      if (!timeline_ && generation_ != video_generation_) {
+        // Limit the sample spanning a pause in a video-only recording to one nominal frame interval.
+        pts = std::min(pts, *last_video_pts_ + nominal_frame_duration_);
+        origin = captured - pts;
+      }
+    }
+    return RecordingFrameTiming{shared_from_this(), pts, origin, last_video_pts_, generation_};
+  }
+
+  void Offer(const PreviewOutput& output, const RecordingFrameTiming& timing) {
     {
       std::lock_guard lock(mutex_);
-      // Leave the producer free to deliver the next preview frame when the recorder falls behind.
-      if (stopping_ || paused_ || pending_) return;
-      if (timeline_) {
-        if (!synchronized_time) {
-          failure_ = CameraError{CameraErrorCode::Unavailable, "The camera does not supply a microphone-compatible capture clock."};
-          stopping_ = true;
-          Signal();
-          return;
-        }
-        const auto time = timeline_->Map(*synchronized_time);
-        if (!time) return;
-        capture_time = *time;
-      }
-      generation = generation_;
+      // Skip the snapshot when the recorder falls behind and keep preview moving.
+      if (!CanQueueFrame(timing)) return;
     }
     try {
-      const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(capture_time).count();
-      auto frame = Require(AcquireRecordingFrame(output.texture, {ticks, recording_timescale}));
+      auto frame = Require(AcquireRecordingFrame(output.texture, {timing.pts.count(), recording_timescale}));
       std::lock_guard lock(mutex_);
-      // A pause and resume can both occur while acquiring a snapshot.
-      if (stopping_ || paused_ || generation != generation_ || pending_) return;
-      pending_ = RecordingFrame{std::move(frame), output.crop, output.rotation, generation};
+      if (!CanQueueFrame(timing)) return;
+      pending_ = RecordingFrame{std::move(frame), output.crop, output.rotation};
+      last_video_pts_ = timing.pts;
+      video_origin_ = timing.origin;
+      video_generation_ = timing.generation;
       Signal();
     } catch (const CameraError& error) {
-      Fail(error, generation);
+      Fail(error, timing);
     } catch (const std::exception& error) {
-      Fail({CameraErrorCode::CaptureFailed, error.what()}, generation);
+      Fail({CameraErrorCode::CaptureFailed, error.what()}, timing);
     }
   }
 
 private:
+  bool CanQueueFrame(const RecordingFrameTiming& timing) const {
+    return !stopping_ && !paused_ && !pending_ &&
+           timing.generation == generation_ && timing.previous_pts == last_video_pts_;
+  }
+
   void Signal() {
     ready_ = true;
     work_.notify_one();
@@ -344,9 +367,9 @@ private:
     Signal();
   }
 
-  void Fail(CameraError error, std::uint64_t generation) {
+  void Fail(CameraError error, const RecordingFrameTiming& timing) {
     std::lock_guard lock(mutex_);
-    if (stopping_ || paused_ || generation != generation_) return;
+    if (!CanQueueFrame(timing)) return;
     failure_ = std::move(error);
     stopping_ = true;
     Signal();
@@ -429,11 +452,7 @@ private:
     VideoFormat input_format;
     Rect crop;
     PreviewRotation rotation = PreviewRotation::R0;
-    std::int64_t timeline_origin = 0;
-    std::int64_t last_input = -1;
-    const auto nominal_frame_duration = std::int64_t{recording_timescale} * frame_rate_denominator_ / frame_rate_numerator_;
-    std::int64_t duration = nominal_frame_duration;
-    std::uint64_t input_generation = 0;
+    std::int64_t duration = nominal_frame_duration_.count();
     bool draining = false;
     const auto wakeup = [weak = weak_from_this()] { if (auto self = weak.lock()) self->Wake(); };
 
@@ -530,8 +549,6 @@ private:
         if (input) {
           auto& frame = input->video;
           if (!encoder) {
-            if (!timeline_) timeline_origin = frame.pts.ticks;
-            input_generation = input->generation;
             input_format = frame.format;
             crop = input->crop;
             rotation = input->rotation;
@@ -546,24 +563,7 @@ private:
             progress = true;
             continue;
           }
-          auto relative = frame;
-          relative.pts.ticks -= timeline_origin;
-          if (relative.pts.ticks <= last_input) {
-            input.reset();
-            progress = true;
-            continue;
-          }
-          const bool resumed = !timeline_ && input->generation != input_generation;
-          if (resumed) {
-            // Limit the sample spanning a pause in a video-only recording to one nominal frame interval.
-            relative.pts.ticks = last_input + std::min(relative.pts.ticks - last_input, nominal_frame_duration);
-          }
-          if (Require(encoder->TrySubmit(relative)) == SubmitStatus::Accepted) {
-            if (resumed) {
-              timeline_origin = frame.pts.ticks - relative.pts.ticks;
-              input_generation = input->generation;
-            }
-            last_input = relative.pts.ticks;
+          if (Require(encoder->TrySubmit(frame)) == SubmitStatus::Accepted) {
             input.reset();
             progress = true;
           }
@@ -616,11 +616,15 @@ private:
   std::chrono::steady_clock::time_point audio_finish_deadline_;
   bool audio_eof_ = false;
   std::uint64_t generation_ = 0;
+  std::optional<std::chrono::microseconds> last_video_pts_;
+  std::chrono::microseconds video_origin_{};
+  std::uint64_t video_generation_ = 0;
   bool ready_ = false;
   bool stopping_ = false;
   bool paused_ = false;
   std::uint32_t frame_rate_numerator_ = 30;
   std::uint32_t frame_rate_denominator_ = 1;
+  std::chrono::microseconds nominal_frame_duration_{};
   std::atomic<std::int64_t> duration_ticks_ = 0;
   std::atomic<bool> finished_ = false;
   std::thread worker_;
@@ -690,14 +694,19 @@ Task<CameraResult<void>> RecordVideoTask(std::shared_ptr<CameraSessionData> owne
       });
 }
 
-void FramePipeline::OfferRecordingFrame(const PreviewOutput& input, std::chrono::nanoseconds capture_time,
-                                        std::optional<std::chrono::nanoseconds> synchronized_time) {
+std::optional<RecordingFrameTiming> FramePipeline::PrepareRecordingFrame(std::chrono::nanoseconds capture_time,
+    std::optional<std::chrono::nanoseconds> synchronized_time) {
   std::shared_ptr<VideoRecording> recording;
   {
     std::lock_guard lock(mutex_);
     recording = recording_;
   }
-  if (recording) recording->Offer(input, capture_time, synchronized_time);
+  if (recording) return recording->PrepareFrame(capture_time, synchronized_time);
+  return {};
+}
+
+void FramePipeline::OfferRecordingFrame(const PreviewOutput& output, const RecordingFrameTiming& timing) {
+  timing.recording->Offer(output, timing);
 }
 
 std::chrono::microseconds CameraSessionData::RecordedDuration() const noexcept {

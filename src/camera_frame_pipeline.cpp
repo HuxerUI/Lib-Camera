@@ -57,6 +57,7 @@ CameraResult<ProcessedFrame> FramePipeline::Process(
     std::uint32_t pixel_width, std::uint32_t pixel_height,
     std::optional<std::chrono::nanoseconds> synchronized_time) {
   try {
+    const auto recording = PrepareRecordingFrame(capture_time, synchronized_time);
     auto& processor = producer.processor;
     if (factory_) {
       if (!processor) {
@@ -66,7 +67,7 @@ CameraResult<ProcessedFrame> FramePipeline::Process(
               {CameraErrorCode::CaptureFailed, "The camera frame processor factory returned an empty processor."});
         }
       }
-      auto result = processor(input, capture_time);
+      auto result = processor(input, {capture_time, recording ? std::optional{recording->pts} : std::nullopt});
       if (!result.Succeeded()) return CameraResult<ProcessedFrame>::Failure(result.Error());
       input = std::move(result).Value();
     }
@@ -82,7 +83,7 @@ CameraResult<ProcessedFrame> FramePipeline::Process(
       if (!factory_) source_crop = *crop;
     }
     const auto mapping = PreviewMapping(input, pixel_width, pixel_height);
-    OfferRecordingFrame(input, capture_time, synchronized_time);
+    if (recording) OfferRecordingFrame(input, *recording);
     return CameraResult<ProcessedFrame>::Success({std::move(input), source_crop,
         mapping ? std::optional{mapping->geometry_revision} : std::nullopt});
   } catch (const CameraError& error) {
