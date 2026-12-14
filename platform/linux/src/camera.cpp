@@ -486,7 +486,7 @@ private:
             auto processed = frames_->Process(producer, {.texture = texture}, time, format->width, format->height,
                                               synchronized_time);
             if (!processed.Succeeded()) throw processed.Error();
-            if (processed.Value().output.texture && processed.Value() != published) {
+            if (processed->output.texture && processed.Value() != published) {
               published = std::move(processed).Value();
               Publish({.state = SessionState::Running, .preview = published->output, .capture_format = capture,
                        .actual_device_id = requested, .preview_geometry_revision = published->preview_geometry_revision},

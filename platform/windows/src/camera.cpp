@@ -537,9 +537,9 @@ public:
         if (!processed.Succeeded()) {
           finished_ = true;
           events->Fail(E_FAIL, processed.Error());
-        } else if (processed.Value().output.texture && processed.Value().output != preview_) {
-          preview_revision_ = processed.Value().preview_geometry_revision;
-          preview_ = std::move(processed).Value().output;
+        } else if (processed->output.texture && processed->output != preview_) {
+          preview_revision_ = processed->preview_geometry_revision;
+          preview_ = std::move(processed->output);
           if (running_) Publish();
         }
       }

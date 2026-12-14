@@ -237,16 +237,16 @@ void TestFrameProcessorFactory() {
   camera::detail::FrameProducer first;
   Check(factory_calls == 0, "The factory must wait for a source frame.");
   auto output = pipeline.Process(first, input, timestamp, width, height);
-  Check(output.Succeeded() && output.Value().output.rotation == PreviewRotation::R90 && factory_calls == 1,
+  Check(output.Succeeded() && output->output.rotation == PreviewRotation::R90 && factory_calls == 1,
         "The first frame must create and use the processor.");
   const auto first_instance = last_instance;
   output = pipeline.Process(first, input, timestamp, width, height);
-  Check(output.Succeeded() && output.Value().output.rotation == PreviewRotation::R180 && factory_calls == 1,
+  Check(output.Succeeded() && output->output.rotation == PreviewRotation::R180 && factory_calls == 1,
         "Successive frames must retain the producer's processor state.");
   camera::detail::FrameProducer next;
   expected_dimensions = {height, width};
   output = pipeline.Process(next, input, timestamp, height, width);
-  Check(output.Succeeded() && output.Value().output.rotation == PreviewRotation::R90 && factory_calls == 2,
+  Check(output.Succeeded() && output->output.rotation == PreviewRotation::R90 && factory_calls == 2,
         "A new producer must get independent processor state.");
   first.processor = {};
   Check(first_instance.expired() && !last_instance.expired(), "Retiring one producer must release its processor.");
@@ -734,7 +734,7 @@ void TestPhotoRequests() {
     });
     producer.join();
     fixture.Await(result);
-    Check(result->Succeeded() && result->Value().PixelWidth() == 2 && result->Value().PixelHeight() == 1,
+    Check(result->Succeeded() && (*result)->PixelWidth() == 2 && (*result)->PixelHeight() == 1,
           "Photo image dimensions must survive the async result.");
     retained_photo = result->Value();
   }

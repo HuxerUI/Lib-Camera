@@ -219,7 +219,7 @@ void TestDevice() {
     {
       std::lock_guard lock(probe->mutex);
       if (probe->photo->Succeeded())
-        std::cout << "Windows photo: " << probe->photo->Value().PixelWidth() << 'x' << probe->photo->Value().PixelHeight() << '\n';
+        std::cout << "Windows photo: " << (*probe->photo)->PixelWidth() << 'x' << (*probe->photo)->PixelHeight() << '\n';
       else if (probe->photo->Error().code == CameraErrorCode::Unavailable)
         std::cout << "Windows photo unavailable on this device: " << probe->photo->Error().message << '\n';
       else
@@ -233,7 +233,7 @@ void TestDevice() {
     std::this_thread::sleep_for(100ms);
     Check(texture->Revision() == final_revision, "Preview published after stop completion.");
     if (probe->photo->Succeeded())
-      Check(!probe->photo->Value().EncodedBytes().empty(), "A photo must remain usable after stop.");
+      Check(!(*probe->photo)->EncodedBytes().empty(), "A photo must remain usable after stop.");
   }
   auto starting = begin({});
   stop(starting);
