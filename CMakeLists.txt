@@ -11,9 +11,6 @@ endif ()
 project(camera VERSION 0.1.0 LANGUAGES NONE)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
-if (HUXERUI_PROJECT_PLAN_ONLY)
-    return()
-endif ()
 
 if (IOS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     enable_language(OBJCXX)
@@ -91,13 +88,17 @@ endif ()
 huxerui_add_library(huxerui_camera
         SOURCES
             ${LIBRARY_SOURCE_FILES}
-        RESOURCES
-            resources
-        RESOURCE_NAMESPACE
-            huxerui_camera
+        PUBLIC_INCLUDES
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:include>"
 )
 
 add_library(HuxerUI::Camera ALIAS huxerui_camera)
+
+huxerui_add_resources(huxerui_camera
+        ROOT resources
+        NAMESPACE huxerui_camera
+)
 
 set(HUXERUI_CAMERA_MEDIA_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-Media"
         CACHE PATH "Lib-Media source checkout required by Camera")
@@ -120,11 +121,6 @@ endif ()
 if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
-
-target_include_directories(huxerui_camera PUBLIC
-        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-        "$<INSTALL_INTERFACE:include>"
-)
 
 target_include_directories(huxerui_camera PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
