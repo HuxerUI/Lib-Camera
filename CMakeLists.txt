@@ -100,12 +100,14 @@ huxerui_add_resources(huxerui_camera
         NAMESPACE huxerui_camera
 )
 
-set(HUXERUI_CAMERA_MEDIA_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-Media"
-        CACHE PATH "Lib-Media source checkout required by Camera")
 if (TARGET HuxerUI::Media)
     huxerui_use_library(huxerui_camera PUBLIC TARGET HuxerUI::Media)
 else ()
-    huxerui_use_library(huxerui_camera PUBLIC TARGET HuxerUI::Media PATH "${HUXERUI_CAMERA_MEDIA_PATH}")
+    huxerui_use_library(huxerui_camera PUBLIC
+            TARGET HuxerUI::Media
+            URL "https://github.com/HuxerUI/Lib-Media.git"
+            COMMIT "331d4ca0931e06fbe393d073ac0443c199838a7e"
+    )
 endif ()
 
 if (TARGET HuxerUI::AudioCapture)
@@ -114,7 +116,7 @@ else ()
     huxerui_use_library(huxerui_camera PUBLIC
             TARGET HuxerUI::AudioCapture
             URL "https://github.com/HuxerUI/Lib-AudioCapture.git"
-            COMMIT "7ded1623272936fc1ccede7932102b045a9fcf23"
+            COMMIT "b08c8c2f48837ba64b31defc16b9810415ae93c1"
     )
 endif ()
 

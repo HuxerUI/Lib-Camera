@@ -60,11 +60,15 @@ huxerui_use_library(example_camera
         PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
 
-huxerui_use_library(example_camera
-        TARGET HuxerUI::QRCode
-        URL "https://github.com/HuxerUI/Lib-QRCode.git"
-        COMMIT "a1890ab631f2b37edef0baaf521ac8793a31b9d2"
-)
+if (TARGET HuxerUI::QRCode)
+    huxerui_use_library(example_camera TARGET HuxerUI::QRCode)
+else ()
+    huxerui_use_library(example_camera
+            TARGET HuxerUI::QRCode
+            URL "https://github.com/HuxerUI/Lib-QRCode.git"
+            COMMIT "a1890ab631f2b37edef0baaf521ac8793a31b9d2"
+    )
+endif ()
 
 if (NOT HUXERUI_LIBRARY_GRAPH_ONLY AND TARGET HuxerUI::huxerui_static)
     # The pinned QRCode target adds a second framework dependency after huxerui_add_library selects the static one.
