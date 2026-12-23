@@ -209,7 +209,7 @@ Task<bool> ExportPhoto(ImageAsset photo, File prepared_file, std::shared_ptr<Fil
       .suggested_name = "photo.jpg",
       .filter = {.name = "JPEG image", .extensions = {"jpg"}, .content_types = {"image/jpeg"}},
   };
-  co_return co_await picker->SaveFileAsync(prepared_file, options);
+  co_return (co_await picker->SaveFileAsync(prepared_file, options)).saved;
 }
 ```
 

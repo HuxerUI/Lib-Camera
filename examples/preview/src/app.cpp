@@ -42,7 +42,7 @@ Text Label(StringVariant text, float size = 13.0F, Color color = secondary,
 }
 
 ThemeSpec CameraTokens() {
-  auto tokens = FlatDarkThemeSpec();
+  auto tokens = HuxerDarkThemeSpec();
   tokens.colors.primary = accent;
   tokens.colors.on_primary = background;
   tokens.colors.primary_container = Color::Rgb(30, 61, 53);
@@ -204,7 +204,7 @@ View ZoomControls(camera::CameraSession session, camera::Zoom zoom, TaskScope ta
         .On<DragEvents::Ended>([state](const DragEvent&) { SetZoomAdjusting(state, false); })
         .On<DragEvents::Canceled>([state](const DragEvent&) { SetZoomAdjusting(state, false); })
         .On<ViewEvents::ScrollInput>([adjust](const ScrollInputEvent& event) {
-          if (event.delta_y == 0.0F) return false;
+          if (event.phase == ScrollPhase::Cancel || event.delta_y == 0.0F) return false;
           adjust(std::exp(-event.delta_y / 160.0F));
           return true;
         }),
@@ -790,7 +790,7 @@ View PhotoReview(ImageAsset photo, BottomSheetContext sheet, TaskScope tasks, St
               .suggested_name = "photo.jpg",
               .filter = {.name = "JPEG image", .extensions = {"jpg"}, .content_types = {"image/jpeg"}},
           };
-          const bool saved = co_await picker->SaveFileAsync(temporary, options);
+          const bool saved = (co_await picker->SaveFileAsync(temporary, options)).saved;
           message = std::string(saved ? "Photo saved." : "Photo was not saved.");
         } else {
           message = std::string("Could not prepare the photo for saving.");
@@ -1153,7 +1153,7 @@ View CameraWorkspace() {
         SaveFileOptions options{
             .filter = {.name = "MP4 video", .extensions = {"mp4"}, .content_types = {"video/mp4"}},
         };
-        saved = co_await picker->SaveFileAsync(source, options);
+        saved = (co_await picker->SaveFileAsync(source, options)).saved;
         video_message = std::string(saved ? "Video saved." : "Video was not saved.");
         if (saved && video_file.Get() == source) video_file = std::nullopt;
       } catch (const std::exception& error) {
@@ -1381,19 +1381,20 @@ View StyledWorkspace() {
   ThemeDefinition theme;
 
   auto button = UseEnvironment<ButtonStyle>();
-  button.background = foreground;
+  button.normal.background = foreground;
+  button.normal.shadow = std::nullopt;
   button.label_style = {Font::System(15.0F).WithWeight(FontWeight::SemiBold), background};
   button.minimum_height = 50.0F;
-  button.corner_radii = CornerRadii{14.0F};
+  button.normal.corner_radii = CornerRadii{14.0F};
   theme.Set(button);
 
   auto icon = UseEnvironment<IconButtonStyle>();
-  icon.foreground = foreground;
-  icon.disabled_foreground = Color::Rgb(100, 112, 125);
+  icon.normal.foreground = foreground;
+  icon.disabled.foreground = Color::Rgb(100, 112, 125);
   icon.minimum_interactive_size = 48.0F;
   icon.state_layer_size = 44.0F;
   icon.icon_size = 22.0F;
-  icon.corner_radius = 12.0F;
+  icon.normal.corner_radii = CornerRadii{12.0F};
   theme.Set(icon);
 
   auto slider = UseEnvironment<SliderStyle>();
@@ -1415,6 +1416,7 @@ View StyledWorkspace() {
   segmented.selected_label = foreground;
   segmented.selected_border = Border(outline, 1.0F);
   segmented.corner_radii = CornerRadii{10.0F};
+  segmented.segment_corner_radii = CornerRadii{7.0F};
   theme.Set(segmented);
 
   return Theme(theme, CameraWorkspace());
@@ -1423,7 +1425,7 @@ View StyledWorkspace() {
 } // namespace
 
 View App() {
-  return FlatTheme(CameraTokens(), StyledWorkspace());
+  return HuxerTheme(CameraTokens(), StyledWorkspace());
 }
 
 const Application application{

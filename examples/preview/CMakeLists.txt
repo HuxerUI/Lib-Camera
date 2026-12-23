@@ -63,7 +63,7 @@ huxerui_use_library(example_camera
 huxerui_use_library(example_camera
         TARGET HuxerUI::QRCode
         URL "https://github.com/HuxerUI/Lib-QRCode.git"
-        COMMIT "533c793e3e4dc0d735bb1083763023afc3755ac7"
+        COMMIT "a1890ab631f2b37edef0baaf521ac8793a31b9d2"
 )
 
 if (NOT HUXERUI_LIBRARY_GRAPH_ONLY AND TARGET HuxerUI::huxerui_static)
