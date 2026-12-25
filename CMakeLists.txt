@@ -106,7 +106,7 @@ else ()
     huxerui_use_library(huxerui_camera PUBLIC
             TARGET HuxerUI::Media
             URL "https://github.com/HuxerUI/Lib-Media.git"
-            COMMIT "331d4ca0931e06fbe393d073ac0443c199838a7e"
+            COMMIT "f00d6fb25f89be534ac5a5d32a12ef381c4c3e5a"
     )
 endif ()
 
@@ -116,7 +116,7 @@ else ()
     huxerui_use_library(huxerui_camera PUBLIC
             TARGET HuxerUI::AudioCapture
             URL "https://github.com/HuxerUI/Lib-AudioCapture.git"
-            COMMIT "b08c8c2f48837ba64b31defc16b9810415ae93c1"
+            COMMIT "a2e198e03485fac048e14f81180ec7396f42b661"
     )
 endif ()
 
