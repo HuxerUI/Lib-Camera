@@ -1,0 +1,128 @@
+// Select platform camera sources, configure Linux GTK4/EGL and Web link flags, and run huxerui.rules.
+
+import std;
+import mcpp;
+import huxerui.rules;
+
+namespace {
+
+std::string quote(std::string_view value) {
+    std::string result = "'";
+    for (const char ch : value) {
+        if (ch == '\'') {
+            result += "'\\''";
+        } else {
+            result += ch;
+        }
+    }
+    return result + "'";
+}
+
+bool probe_pkg_config(std::string_view spec, std::string_view tag, bool required) {
+    const std::string output = std::string(mcpp::out_dir()) + "/camera-pkg-config-" + std::string(tag) + ".txt";
+    const std::string command = "pkg-config --cflags --libs " + std::string(spec) + " > " + quote(output) + " 2>&1";
+    const bool success = std::system(command.c_str()) == 0;
+    std::ifstream flags(output);
+    if (!success || !flags) {
+        if (required) {
+            std::cerr << "Lib-Camera: Linux build requires " << spec << " via pkg-config.\n";
+            if (flags) {
+                std::cerr << flags.rdbuf();
+            }
+        }
+        return false;
+    }
+    std::string flag;
+    while (flags >> flag) {
+        if (flag.starts_with("-I")) {
+            mcpp::include_dir(flag.substr(2).c_str());
+        } else if (flag.starts_with("-L")) {
+            mcpp::link_search(flag.substr(2).c_str());
+        } else if (flag.starts_with("-l")) {
+            mcpp::link_lib(flag.substr(2).c_str());
+        } else if (flag.starts_with("-Wl,")) {
+            mcpp::link_flag(flag.c_str());
+        } else if (flag == "-pthread" || flag.starts_with("-msse") || flag.starts_with("-mfpmath")) {
+            // Dialect flags belong to the whole graph rather than one package's BMI.
+        } else {
+            mcpp::cxxflag(flag.c_str());
+        }
+    }
+    return true;
+}
+
+bool configure_linux() {
+    for (const char* var : {"PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"}) {
+        mcpp::rerun_if_env_changed(var);
+    }
+    if (!probe_pkg_config("'gtk4 >= 4.14'", "gtk4", true)) {
+        return false;
+    }
+    if (probe_pkg_config("egl glesv2", "egl", false)) {
+        mcpp::cxxflag("-DHUXERUI_CAMERA_DMA_BUF_EGL");
+    }
+    return true;
+}
+
+} // namespace
+
+int main() {
+    const std::string root = mcpp::manifest_dir();
+    const std::string_view os = mcpp::target_os();
+    const std::string_view env = mcpp::target_env();
+
+    huxerui::rules::options options;
+    options.sources = {
+        "src/camera.cpp",
+        "src/camera_analysis.cpp",
+        "src/camera_frame_pipeline.cpp",
+        "src/camera_preview.cpp",
+        "src/camera_session.cpp",
+        "src/camera_recording.cpp",
+        "src/camera_recording_audio.cpp",
+    };
+
+    if (env == "android") {
+        options.sources.push_back("platform/android/src/main/cpp/analysis_gl.cpp");
+        options.sources.push_back("platform/android/src/main/cpp/camera.cpp");
+        options.sources.push_back("platform/android/src/main/cpp/output_texture.cpp");
+        mcpp::include_dir((root + "/platform/android/src/main/cpp").c_str());
+    } else if (os == "ios") {
+        options.sources.push_back("src/camera_analysis_apple.mm");
+        options.sources.push_back("platform/ios/src/camera.mm");
+        options.sources.push_back("platform/ios/src/output_texture.mm");
+        options.sources.push_back("platform/ios/src/recording_frame.mm");
+    } else if (os == "macos") {
+        options.sources.push_back("src/camera_analysis_apple.mm");
+        options.sources.push_back("platform/macos/src/camera.mm");
+        options.sources.push_back("platform/macos/src/output_texture.mm");
+        options.sources.push_back("platform/macos/src/recording_frame.mm");
+    } else if (os == "windows") {
+        options.sources.push_back("platform/windows/src/analysis_d3d11.cpp");
+        options.sources.push_back("platform/windows/src/camera.cpp");
+        options.sources.push_back("platform/windows/src/camera_photo.cpp");
+        options.sources.push_back("platform/windows/src/output_texture.cpp");
+        mcpp::include_dir((root + "/platform/windows/src").c_str());
+    } else if (os == "linux") {
+        if (!configure_linux()) {
+            return 1;
+        }
+        options.sources.push_back("src/camera_unavailable.cpp");
+        options.sources.push_back("src/camera_texture_photo.cpp");
+        options.sources.push_back("platform/linux/src/analysis_dmabuf.cpp");
+        options.sources.push_back("platform/linux/src/camera.cpp");
+        options.sources.push_back("platform/linux/src/recording_frame.cpp");
+        mcpp::include_dir((root + "/platform/linux/src").c_str());
+    } else if (os == "emscripten") {
+        options.sources.push_back("src/camera_unavailable.cpp");
+        options.sources.push_back("src/camera_texture_photo.cpp");
+        options.sources.push_back("platform/web/src/camera.cpp");
+        options.sources.push_back("platform/web/src/recording_frame.cpp");
+        mcpp::link_flag("--bind");
+    } else {
+        std::cerr << "Lib-Camera supports Windows, macOS, Linux, Android, iOS, and Web.\n";
+        return 1;
+    }
+
+    return huxerui::rules::configure(std::move(options)) ? 0 : 1;
+}

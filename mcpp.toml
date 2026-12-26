@@ -1,0 +1,79 @@
+[package]
+namespace   = "huxerui"
+name        = "camera"
+version     = "0.1.0"
+standard    = "c++23"
+license     = "MIT"
+repo        = "https://github.com/HuxerUI/Lib-Camera"
+description = "Cross-platform camera preview, frame processing, analysis, still photo, and video recording library for HuxerUI"
+
+# The library's public identity. huxerui.rules derives `huxerui_camera` as the resource namespace,
+# matching CMake's `huxerui_add_resources(huxerui_camera ROOT resources NAMESPACE huxerui_camera)`.
+# Hand-maintained modules/camera.cppm guards platform GPU analysis interop headers (including
+# `<huxerui/web/camera_analysis.h>`, which includes `<emscripten/val.h>`).
+[package.metadata.huxerui]
+library         = "HuxerUI::Camera"
+resources       = "resources"
+name            = "Camera"
+id              = "org.huxerui.lib.camera"
+namespace       = "huxerui::camera"
+cpp_modules_gen = false
+
+[dependencies]
+huxerui.huxerui      = "0.9.6"
+huxerui.media        = "0.1.0"
+huxerui.audiocapture = "0.1.0"
+
+[targets.huxerui_camera]
+kind = "lib"
+
+# The module an mcpp consumer imports (`import huxerui.camera;`); a CMake consumer includes `<huxerui/camera.h>`.
+[lib]
+path = "modules/camera.cppm"
+
+[build]
+# build.mcpp selects platform sources and runs huxerui::rules::configure() (with hcg for src/camera_preview.cpp).
+sources                 = []
+include_dirs            = ["include", "src"]
+private_include_dirs    = ["src"]
+macos_deployment_target = "12.0"
+
+[target.windows.build]
+defines = ["NOMINMAX", "UNICODE", "_UNICODE"]
+
+[target.windows.runtime]
+libraries = [
+    "mfplat",
+    "mf",
+    "mfuuid",
+    "d3d11",
+    "d2d1",
+    "windowscodecs",
+    "runtimeobject",
+    "ole32",
+    "oleaut32",
+    "cfgmgr32",
+]
+
+[target.macos.build]
+cxxflags = ["-fobjc-arc"]
+
+[target.macos.runtime]
+frameworks = ["AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "ImageIO", "Accelerate", "Metal"]
+libraries  = ["pthread"]
+
+[target.'cfg(os = "ios")'.build]
+cxxflags = ["-fobjc-arc"]
+
+[target.'cfg(os = "ios")'.runtime]
+frameworks = ["AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "ImageIO", "Accelerate", "Metal"]
+libraries  = ["pthread"]
+
+[target.'cfg(env = "android")'.runtime]
+libraries = ["EGL", "GLESv2"]
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.runtime]
+libraries = ["pthread"]
+
+[target.'cfg(os = "emscripten")']
+requires_abi = { exceptions = true }
